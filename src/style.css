@@ -609,6 +609,10 @@ input[type=file] { display:none; }
 .canvas-zoom-reset { background:none; border:none; padding:0; font-size:12px; color:var(--gray-400); text-decoration:underline; cursor:pointer; font-family:inherit; }
 .canvas-zoom-reset:hover { color:var(--black); }
 .canvas-zoom-hint { font-size:11px; color:var(--gray-400); }
+.canvas-undo-redo { display:inline-flex; gap:4px; margin-right:6px; }
+.canvas-undo-btn { background:none; border:1px solid var(--gray-200); border-radius:6px; width:28px; height:26px; font-size:12px; color:var(--gray-600); cursor:pointer; }
+.canvas-undo-btn:hover:not(:disabled) { color:var(--black); border-color:var(--gray-400); }
+.canvas-undo-btn:disabled { opacity:.35; cursor:default; }
 .canvas-bleed-hint { font-size:11px; color:var(--gray-400); margin:-2px 0 .5rem; }
 
 .canvas-scroll { overflow:auto; max-height:calc(100vh - 280px); border-radius:6px; scrollbar-width:none; -ms-overflow-style:none; }

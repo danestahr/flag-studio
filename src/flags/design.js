@@ -25,6 +25,7 @@ import { logoThumbHtml, downloadLogo } from '../media-utils.js';
 import { renderSidebar, renderLogosTileShell, setSidebarProjectName, paintCachedProjectName } from '../sidebar.js';
 import { renderLogoTray } from '../logo-tray.js';
 import { renderCanvasPanel } from '../canvas-panel.js';
+import { setupFlagUndo, recordFlagChange, UNDO_REDO_HTML } from './undo.js';
 import { refreshImageBoxClips } from '../image-box.js';
 
 let isDirty = false;
@@ -43,6 +44,7 @@ const flagExpCanvas = renderCanvasPanel(document.getElementById('flagExpCanvasPa
   wrapId: 'flagExpZoomWrap',
   zoomValueId: 'flagExpZoomValue',
   zoomResetId: 'flagExpZoomReset',
+  undoRedoHtml: UNDO_REDO_HTML,
   aspect: () => canvasAspect(getFlag()),
   getZoom: () => _flagExpZoom,
   setZoom: v => { _flagExpZoom = v; },
@@ -64,6 +66,7 @@ async function ensureProject() {
 }
 
 function markDirty() {
+  recordFlagChange();
   isDirty = true;
   document.getElementById('saveDraftBtn')?.classList.add('dirty');
   ensureProject().catch(console.error);
@@ -1023,7 +1026,17 @@ if (_urlProject) {
     renderFlagP1Controls();
     checkStep1();
     syncSidebar();
+    setupFlagUndo({
+      persist: () => window.saveDraft(),
+      onRestore: () => { showFlagExpanded(S.flagId); renderFlagP1Controls(); checkStep1(); renderLib(); },
+    });
   } catch (err) {
     console.error('Could not load project', err);
   }
+} else {
+  // Brand-new project (no id yet): history starts empty on the default design.
+  setupFlagUndo({
+    persist: () => window.saveDraft(),
+    onRestore: () => { showFlagExpanded(S.flagId); renderFlagP1Controls(); checkStep1(); renderLib(); },
+  });
 }
