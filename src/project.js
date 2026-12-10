@@ -3,12 +3,13 @@ import './icons.js';
 import { requireAuth, isStaffOrAdmin } from './auth.js';
 import { loadProject, loadFlagConfig, loadHoleSignConfig, loadOrderIntake,
          updateProject, deleteProject, upsertCustomerInfo,
-         submitDesignForReview, adminRequestDesignChanges, adminReopenDesignReview, adminCancelDesignCompletion, adminSendDesignProof, adminMarkDesignSentToPrint,
+         submitDesignForReview, adminRequestDesignChanges, adminReopenDesignReview, adminCancelDesignCompletion, adminSendDesignProof, resolveFeedback, adminMarkDesignSentToPrint,
          sendProofReady, loadLatestEmailFailure, loadLatestChangeNote, loadLatestPrintAction, sendPrestigeOrder, loadLatestPrestigeOrder, currentFlagDesignHash, loadLatestPrestigeDownload, loadLatestPrestigeDownloadError,
          pipedriveSearchDeals, pipedriveGetDeal, pipedriveLinkDeal, loadLatestPipedriveSync, pipedriveMoveDeal } from './supabase.js';
 import { FLAGS, LISTED_FLAGS } from './data.js';
 import { loadAllFlags } from './svgLoader.js';
 import { hydrateFlagStateForProject, buildFlagsPrintZip } from './flags/print-export.js';
+import { toast } from './toast.js';
 import { esc } from './dom-utils.js';
 import { calcEffectiveDeadline, leadExtraFor, formatDate } from './intake-shared.js';
 import { confirmPrestigeSend } from './prestige-send-modal.js';
@@ -1045,7 +1046,11 @@ window.sendProofToClient = async function (productType) {
     // admin_send_design_proof only accepts submitted/needs_changes/proof_sent.
     if (status === 'draft') await submitDesignForReview(pid, productType);
     const token = await adminSendDesignProof(pid, productType);
-    const reviewUrl = `${window.location.origin}/review?token=${token}`;
+    // Sending the proof reopens the design for the client: mark the edit
+    // requests they sent as addressed so review.html stops showing the
+    // "designer is reviewing your notes" holding screen.
+    await resolveFeedback(pid, productType).catch(err => console.warn('resolveFeedback failed', err));
+    const reviewUrl = `${window.location.origin}/review?token=${token}&tab=${productType === 'flags' ? 'flags' : 'hole-signs'}`;
     const contact = contactInfo();
     let emailProblem = '';
     if (!contact.email) {
@@ -1092,10 +1097,9 @@ function extractSendGridMessage(raw) {
 
 window.copyReviewLink = function (productType) {
   if (!_project?.share_token) return;
-  const url = `${window.location.origin}/review?token=${_project.share_token}`;
+  const url = `${window.location.origin}/review?token=${_project.share_token}&tab=${productType === 'flags' ? 'flags' : 'hole-signs'}`;
   navigator.clipboard.writeText(url).then(() => {
-    setReviewPanelStatus(productType, 'Link copied!');
-    setTimeout(() => setReviewPanelStatus(productType, ''), 2000);
+    toast.success('Review link copied');
   });
 };
 
@@ -1110,13 +1114,22 @@ window.copyReviewLink = function (productType) {
 // status/variation count while copying the link.
 window.refreshProjectStatus = async function (productType) {
   try {
+    // Update = "the design is ready again": reopen it for the client. Only
+    // from needs_changes/proof_sent - a first send still goes through
+    // Send proof so the email goes out.
+    const status = cfgFor(productType)?.status;
+    if (status === 'needs_changes' || status === 'proof_sent') {
+      await adminSendDesignProof(pid, productType);
+      await resolveFeedback(pid, productType);
+    }
     await loadProjectData();
     renderToolCards();
-    setReviewPanelStatus(productType, 'Updated with the latest design.');
-    setTimeout(() => setReviewPanelStatus(productType, ''), 2000);
+    setReviewPanelStatus(productType, '');
+    toast.success('Updated', { message: 'The review link now shows the latest design.' });
   } catch (err) {
     console.error('Failed to refresh project status', err);
-    setReviewPanelStatus(productType, 'Could not refresh — try again.');
+    setReviewPanelStatus(productType, '');
+    toast.error('Could not refresh', { message: 'Please try again.' });
   }
 };
 

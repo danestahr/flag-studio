@@ -29,6 +29,7 @@ let currentProject = null;
 // Seeded from the ?tab= URL param so a gallery's "share for review" link can
 // deep-link a reviewer straight to the relevant product.
 let activeTab = null;
+let scopedTab = null;   // set from ?tab=; hides the other product entirely
 
 // Loads the flag design (template, colors, variations, logo library) from a
 // freshly-fetched project record into `S`. Shared by the initial load and the
@@ -124,6 +125,10 @@ async function init() {
   // were actually shown, instead of always defaulting to flags first.
   const tabParam = params.get('tab');
   activeTab = (tabParam === 'flags' || tabParam === 'hole-signs') ? tabParam : null;
+  // A link carrying ?tab= is a per-product link: it shows only that design.
+  // (Same share token as the project - this scopes the page, it isn't a
+  // separate credential.) Without ?tab= both designs show, as before.
+  scopedTab = activeTab;
 
   root.innerHTML = '<div class="rv-loading">Loading…</div>';
 
@@ -376,8 +381,8 @@ function isSentForReview(status) { return SENT_FOR_REVIEW_STATUSES.includes(stat
 // every product type it actually has, not just the one tab just submitted -
 // just became fully approved).
 function computeApprovalState() {
-  const hasFlags = S.variations.length > 0 && isSentForReview(currentProject?.flagConfig?.status);
-  const hasHoleSigns = hsVariations.length > 0 && isSentForReview(currentProject?.holeSignConfig?.status);
+  const hasFlags = scopedTab !== 'hole-signs' && S.variations.length > 0 && isSentForReview(currentProject?.flagConfig?.status);
+  const hasHoleSigns = scopedTab !== 'flags' && hsVariations.length > 0 && isSentForReview(currentProject?.holeSignConfig?.status);
 
   // Locked when every variation of that product type has been submitted with
   // feedback that is still active (approved, or needs_edits and not yet
@@ -404,7 +409,20 @@ function computeApprovalState() {
   const allHsApproved    = !hasHoleSigns || isApprovedSet(hsVariations, localHsFeedback);
   const allApproved = allLocked && allFlagsApproved && allHsApproved;
 
-  return { hasFlags, hasHoleSigns, allFlagsLocked, allHsLocked, allLocked, allFlagsApproved, allHsApproved, allApproved };
+  // "Revising": the client has sent notes and the designer is working on
+  // them. Hide the design entirely so a refresh can't expose work in
+  // progress. Covers staff kick-back (needs_changes) and a submitted
+  // edit request that staff haven't yet answered with a new proof.
+  const isRevising = (cfg, vars, map, submitted) => {
+    if (cfg?.status === 'needs_changes') return true;
+    if (cfg?.status !== 'proof_sent') return false;
+    return vars.length > 0 && vars.every(v => submitted.has(v.id))
+      && vars.some(v => map[v.id]?.status === 'needs_edits' && !map[v.id]?.resolved);
+  };
+  const flagsRevising = hasFlags && isRevising(currentProject?.flagConfig, S.variations, localFeedback, submittedFlags);
+  const hsRevising = hasHoleSigns && isRevising(currentProject?.holeSignConfig, hsVariations, localHsFeedback, submittedHs);
+
+  return { flagsRevising, hsRevising, hasFlags, hasHoleSigns, allFlagsLocked, allHsLocked, allLocked, allFlagsApproved, allHsApproved, allApproved };
 }
 
 // Per-variation quantity stepper on the proof. Editable only while that
@@ -459,7 +477,7 @@ function wireQty(card, v, kind) {
 
 function renderPage(project) {
   currentProject = project;
-  const { hasFlags, hasHoleSigns, allFlagsLocked, allHsLocked, allLocked, allFlagsApproved, allHsApproved, allApproved } = computeApprovalState();
+  const { flagsRevising, hsRevising, hasFlags, hasHoleSigns, allFlagsLocked, allHsLocked, allLocked, allFlagsApproved, allHsApproved, allApproved } = computeApprovalState();
   const showTabs = hasFlags && hasHoleSigns;
   const n = S.variations.length;
   const flagTotalQty = S.variations.reduce((sum, v) => sum + (parseInt(v.qty, 10) || 1), 0);
@@ -482,6 +500,7 @@ function renderPage(project) {
   const activeIsFlags = showTabs ? activeTab === 'flags' : hasFlags;
   const activeApproved = hasAny && (activeIsFlags ? allFlagsApproved : allHsApproved);
   const activeLocked   = hasAny && (activeIsFlags ? allFlagsLocked   : allHsLocked);
+  const activeRevising = hasAny && (activeIsFlags ? flagsRevising : hsRevising);
 
   const instructionsText = activeApproved
     ? 'Approved — this design will be sent to print.'
@@ -554,12 +573,12 @@ function renderPage(project) {
         <div class="rv-meta">${meta}</div>
       </div>`}
       ${tabsHtml}
-      ${activeApproved ? `${confirmCardHtml('Approved', 'This design will be sent to print.')}${approvedByHtml}` : `<div class="rv-info-section">
+      ${activeRevising ? confirmCardHtml('Your notes are being reviewed', "The designer is reviewing your notes and will let you know when they're ready for review.") : activeApproved ? `${confirmCardHtml('Approved', 'This design will be sent to print.')}${approvedByHtml}` : `<div class="rv-info-section">
         <div class="rv-instructions${instructionsClass}">${instructionsText}</div>
         ${nameRow}
       </div>`}
 
-      ${hasFlags ? `
+      ${hasFlags && !flagsRevising ? `
         <div class="rv-tab-panel" data-tab="flags"${showTabs && activeTab !== 'flags' ? ' hidden' : ''}>
           ${allFlagsApproved ? '' : `
           <div class="rv-summary" id="rvSummary">
@@ -586,7 +605,7 @@ function renderPage(project) {
         </div>
       ` : ''}
 
-      ${hasHoleSigns ? `
+      ${hasHoleSigns && !hsRevising ? `
         <div class="rv-tab-panel" data-tab="hole-signs"${showTabs && activeTab !== 'hole-signs' ? ' hidden' : ''}>
           ${allHsApproved ? '' : `
           <div class="rv-summary" id="hsRvSummary">
@@ -614,13 +633,13 @@ function renderPage(project) {
       ` : ''}
     </div>`;
 
-  if (hasFlags && !allFlagsApproved) {
+  if (hasFlags && !flagsRevising && !allFlagsApproved) {
     const container = document.getElementById('rvVariations');
     S.variations.forEach(v => container.appendChild(buildCard(v, localFeedback[v.id] || {})));
     updateSummary();
   }
 
-  if (hasHoleSigns && !allHsApproved) {
+  if (hasHoleSigns && !hsRevising && !allHsApproved) {
     const container = document.getElementById('hsRvVariations');
     hsVariations.forEach(v => container.appendChild(buildHsCard(v, localHsFeedback[v.id] || {})));
     updateHsSummary();
