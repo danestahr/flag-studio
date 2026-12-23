@@ -131,7 +131,7 @@ serve(async (req) => {
       }),
     });
 
-    if (res.ok) await logEmail({ kind: 'proof-ready', projectId: projectId, recipient: toEmail, ok: true, httpStatus: res.status });
+    if (res.ok) await logEmail({ kind: 'proof-ready', projectId: projectId, recipient: toEmail, ok: true, httpStatus: res.status, messageId: res.headers.get('x-message-id') });
     if (!res.ok) {
       const body = await res.text();
       console.error('SendGrid error', res.status, body);

@@ -128,7 +128,7 @@ serve(async (req) => {
       return new Response(JSON.stringify({ error: 'SendGrid failed', status: res.status }), { status: 500, headers: JSON_HEADERS });
     }
 
-    await logEmail({ kind: KIND, projectId, recipient: intake.contact_email, ok: true, httpStatus: res.status });
+    await logEmail({ kind: KIND, projectId, recipient: intake.contact_email, ok: true, httpStatus: res.status, messageId: res.headers.get('x-message-id') });
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: JSON_HEADERS });
   } catch (err) {
     console.error(err);

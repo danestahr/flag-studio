@@ -288,7 +288,7 @@ serve(async (req) => {
         body: JSON.stringify({ sent_at: new Date().toISOString(), delivery_status: 'pending', delivery_detail: null, delivery_updated_at: new Date().toISOString() }),
       }).catch(err => console.error('sent_at update failed', err));
     }
-    if (res.ok) await logEmail({ kind: 'prestige-order', projectId: projectId, recipient: toEmail, ok: true, httpStatus: res.status });
+    if (res.ok) await logEmail({ kind: 'prestige-order', projectId: projectId, recipient: toEmail, ok: true, httpStatus: res.status, messageId: res.headers.get('x-message-id') });
     if (!res.ok) {
       const body = await res.text();
       console.error('SendGrid error', res.status, body);

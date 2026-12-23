@@ -740,6 +740,26 @@ async function callEdgeFunction(name, body) {
   return res.json();
 }
 
+// Newest emails for the staff email log page (staff/admin only via RLS), with
+// each project's name attached (blank if it has none or was deleted).
+export async function loadEmailLog(limit = 500) {
+  const { data, error } = await supabase
+    .from('email_log')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  const ids = [...new Set(data.map(r => r.project_id).filter(Boolean))];
+  const names = new Map();
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data: projects, error: projectsError } = await supabase
+      .from('projects').select('id, name').in('id', ids.slice(i, i + 100));
+    if (projectsError) throw projectsError;
+    projects.forEach(p => names.set(p.id, p.name));
+  }
+  return { rows: data.map(r => ({ ...r, projectName: names.get(r.project_id) || '' })), limit };
+}
+
 // Latest failed send for a project (staff/admin only via RLS; null for anyone
 // else). Rows are written by the send-* edge functions.
 export async function loadLatestEmailFailure(projectId, kind) {
