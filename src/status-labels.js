@@ -17,6 +17,7 @@ export const STATUS_GROUPS = {
   needs_edits: { label: 'Revisions', statuses: ['needs_changes'] },
   approved: { label: 'Approved', statuses: ['approved'] },
   completed: { label: 'Completed', statuses: ['sent_to_print'] },
+  shipped: { label: 'Shipped', statuses: ['shipped'] },
 };
 
 export const STATUS_LABEL = Object.fromEntries(

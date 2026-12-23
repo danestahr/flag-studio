@@ -393,6 +393,9 @@ verify_jwt = false
 [functions.prestige-download]
 verify_jwt = false
 
+[functions.prestige-schedule]
+verify_jwt = false
+
 [analytics]
 enabled = true
 port = 54327

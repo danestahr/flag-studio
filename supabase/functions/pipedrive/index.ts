@@ -9,6 +9,11 @@
 //   get-deal        staff   { dealId } -> { deal: { id, title, status, stage_id, url } } (404 if gone)
 //   list-board      staff   { productType } -> { pipelineId, stages: [{ id, name, order }], deals: [{ id, title, stage_id, org, person, owner, value, currency, url, ... }] }
 //                   Open deals in the pipeline mapped for that product, for the read-only board view.
+//   set-approval-date  service role  { projectId } -> writes order_intakes.approval_deadline to the
+//                   linked deals' date field (needs PIPEDRIVE_APPROVAL_DATE_FIELD). Fired by a trigger.
+//   backfill-approval-date  service role  { offset, limit } -> one-off batch push of every linked project's date
+//   set-flag-tracking  service role  { projectId } -> writes projects.flag_tracking_number to the
+//                   flags deal's text field (needs PIPEDRIVE_FLAG_TRACKING_FIELD). Fired by a trigger.
 //   link-deal       staff   { projectId, productType, dealId | null } -> stores/clears the link
 //   move-deal       staff OR service role   { projectId, productType }
 //                   Moves the linked deal to the stage mapped to the design's CURRENT status.
@@ -27,6 +32,7 @@
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { buildCustomerInfoFromDeal } from '../_shared/pipedrive-deal-info.ts';
+import { startOrderForCustomer } from '../_shared/start-order.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -157,6 +163,59 @@ const STATUS_TABLE: Record<ProductType, string> = {
 
 const PROJECT_LINK_FIELD = Deno.env.get('PIPEDRIVE_PROJECT_LINK_FIELD')?.trim() || undefined;
 const APP_URL = Deno.env.get('APP_URL')?.replace(/\/$/, '');
+// Optional: API key of the "Artwork Approval Date" date field on deals. When set, the computed
+// order_intakes.approval_deadline is pushed to every linked deal (see setApprovalDate).
+const APPROVAL_DATE_FIELD = Deno.env.get('PIPEDRIVE_APPROVAL_DATE_FIELD')?.trim() || undefined;
+
+// Optional: API key of the "Flag Tracking #" text field. When set, projects.flag_tracking_number is
+// pushed to the project's FLAGS deal only (see setFlagTracking).
+const FLAG_TRACKING_FIELD = Deno.env.get('PIPEDRIVE_FLAG_TRACKING_FIELD')?.trim() || undefined;
+
+// Service-role only (fired by the projects trigger). Reads the number from the DB, never from the
+// caller; null/blank clears the field.
+async function setFlagTracking(projectId: string) {
+  if (!FLAG_TRACKING_FIELD) return { ok: true, skipped: 'not_configured' };
+  const projects = await rest(`projects?id=eq.${projectId}&select=pipedrive_flags_deal_id,flag_tracking_number&limit=1`);
+  if (!projects?.length) throw new HttpError(400, 'Invalid project');
+  const dealId = projects[0].pipedrive_flags_deal_id;
+  if (!dealId) return { ok: true, skipped: 'no_flags_deal' };
+  const value = projects[0].flag_tracking_number?.trim() || null;
+  try {
+    await pd(`deals/${dealId}`, { method: 'PATCH', body: JSON.stringify({ custom_fields: { [FLAG_TRACKING_FIELD]: value } }) });
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) return { ok: true, skipped: 'deal_gone' };
+    throw e;
+  }
+  return { ok: true };
+}
+
+// Service-role only (fired by the order_intakes trigger). Reads the date from the DB, never from
+// the caller, and writes it (YYYY-MM-DD, or null when there is none) to the flags and hole-sign
+// deals linked to the project. Best-effort per deal; a deal gone from Pipedrive is skipped.
+async function setApprovalDate(projectId: string, skipIfNoDate = false) {
+  if (!APPROVAL_DATE_FIELD) return { ok: true, skipped: 'not_configured' };
+  const [projects, intakes] = await Promise.all([
+    rest(`projects?id=eq.${projectId}&select=pipedrive_flags_deal_id,pipedrive_hs_deal_id&limit=1`),
+    rest(`order_intakes?project_id=eq.${projectId}&select=approval_deadline&order=created_at.desc&limit=1`),
+  ]);
+  if (!projects?.length) throw new HttpError(400, 'Invalid project');
+  const value: string | null = intakes?.[0]?.approval_deadline ?? null;
+  // Backfill must never blank a date someone typed into Pipedrive for a project with no intake yet.
+  if (skipIfNoDate && !value) return { ok: true, skipped: 'no_date' };
+  const dealIds = [...new Set([projects[0].pipedrive_flags_deal_id, projects[0].pipedrive_hs_deal_id].filter(Boolean))] as number[];
+  const failed: number[] = [];
+  for (const dealId of dealIds) {
+    try {
+      await pd(`deals/${dealId}`, { method: 'PATCH', body: JSON.stringify({ custom_fields: { [APPROVAL_DATE_FIELD]: value } }) });
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) continue;
+      console.error('approval date field update failed', dealId, e);
+      failed.push(dealId);
+    }
+  }
+  if (failed.length) throw new HttpError(502, `Approval date not written to deal(s) ${failed.join(', ')}`);
+  return { ok: true, deals: dealIds.length };
+}
 
 // Write (or clear, with null) the project URL on a deal. Best-effort: the Studio link itself is
 // already saved, so a Pipedrive hiccup here is reported as a warning rather than failing the link.
@@ -316,7 +375,10 @@ async function createFromDeal(productType: ProductType, dealIdRaw: unknown) {
   const row = rows?.[0];
   if (!row?.project_id) throw new HttpError(502, 'Could not create the project');
   const warning = row.created ? await setProjectLinkField(dealId, row.project_id) : null;
-  return { ok: true, projectId: row.project_id, created: !!row.created, ...(warning ? { warning } : {}) };
+  // First creation only: same customer "order started" email (Step 2 resume link) + internal
+  // design-team notification the webhook sends. Best-effort; the project exists either way.
+  const email = row.created ? await startOrderForCustomer(row.project_id, info) : 'not_attempted';
+  return { ok: true, projectId: row.project_id, created: !!row.created, email, ...(warning ? { warning } : {}) };
 }
 
 async function linkDeal(projectId: string, productType: ProductType, dealIdRaw: unknown) {
@@ -376,6 +438,9 @@ async function linkDeal(projectId: string, productType: ProductType, dealIdRaw: 
   let warning: string | null = null;
   if (previousDealId && previousDealId !== dealId) warning = await setProjectLinkField(previousDealId, null);
   if (dealId) warning = (await setProjectLinkField(dealId, projectId)) ?? warning;
+  // A newly linked deal picks up the approval date the project already has.
+  if (dealId && productType === 'flags') { try { await setFlagTracking(projectId); } catch (e) { console.error('flag tracking on link failed', dealId, e); } }
+  if (dealId) { try { await setApprovalDate(projectId); } catch (e) { console.error('approval date on link failed', dealId, e); } }
   return { ok: true, deal, filled, named, ...(warning ? { warning } : {}) };
 }
 
@@ -417,6 +482,31 @@ async function backfillLinkField(offsetRaw: unknown, limitRaw: unknown) {
     }
   }
   return { ok: true, updated, failed, next: (rows?.length ?? 0) === limit ? offset + limit : null };
+}
+
+// Service-role only, one-off: write the approval date onto every already-linked deal. Same batching
+// (offset/limit, call again with `next`) and idempotency as backfillLinkField. Projects without an
+// approval date are skipped, never cleared.
+async function backfillApprovalDate(offsetRaw: unknown, limitRaw: unknown) {
+  if (!APPROVAL_DATE_FIELD) throw new HttpError(409, 'PIPEDRIVE_APPROVAL_DATE_FIELD not set');
+  const offset = Math.max(0, Number(offsetRaw) || 0);
+  const limit = Math.min(50, Math.max(1, Number(limitRaw) || 25));
+  const rows = await rest(
+    `projects?or=(pipedrive_flags_deal_id.not.is.null,pipedrive_hs_deal_id.not.is.null)` +
+      `&select=id&order=created_at.asc,id.asc&offset=${offset}&limit=${limit}`,
+  );
+  let updated = 0, skipped = 0;
+  const failed: string[] = [];
+  for (const r of rows ?? []) {
+    try {
+      const res: any = await setApprovalDate(r.id, true);
+      if (res.skipped) skipped++; else updated++;
+    } catch (e) {
+      console.error('approval date backfill failed', r.id, e);
+      failed.push(r.id);
+    }
+  }
+  return { ok: true, updated, skipped, failed, next: (rows?.length ?? 0) === limit ? offset + limit : null };
 }
 
 async function moveDeal(projectId: string, productType: ProductType) {
@@ -547,6 +637,15 @@ serve(async (req) => {
       case 'backfill-link-field':
         if (!service) return json({ error: 'Forbidden' }, 403);
         return json(await backfillLinkField(body.offset, body.limit), 200);
+      case 'set-approval-date':
+        if (!service) return json({ error: 'Forbidden' }, 403);
+        return json(await setApprovalDate(parseUuid(body.projectId)), 200);
+      case 'backfill-approval-date':
+        if (!service) return json({ error: 'Forbidden' }, 403);
+        return json(await backfillApprovalDate(body.offset, body.limit), 200);
+      case 'set-flag-tracking':
+        if (!service) return json({ error: 'Forbidden' }, 403);
+        return json(await setFlagTracking(parseUuid(body.projectId)), 200);
       case 'move-deal': {
         // Only the trusted service-role path may name a log row.
         const logId = service && body.logId ? parseUuid(body.logId) : null;

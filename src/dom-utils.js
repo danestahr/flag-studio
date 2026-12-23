@@ -20,6 +20,12 @@ export function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+// Clickable FedEx tracking link for a saved tracking number (opens in a new tab).
+export function trackingLinkHtml(number) {
+  const href = `https://www.fedex.com/fedextrack/?trknbr=${encodeURIComponent(String(number).trim())}`;
+  return `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:underline" title="Track on FedEx">${esc(number)}</a>`;
+}
+
 // Trigger a browser download of a blob/object URL.
 export function dl(url, name) {
   const a = document.createElement('a');

@@ -3,7 +3,7 @@ import './order.css'; // .flag-tmpl-* classes, reused by template-gallery.js
 import './icons.js';
 import { getSession } from './supabase.js';
 import { initHeaderForSession, injectHeaderCta } from './auth.js';
-import { listProjects, createProject, deleteProject, getMyRole } from './supabase.js';
+import { listProjects, createProject, deleteProject, getMyRole, loadPrestigeScheduleToken } from './supabase.js';
 import { esc } from './dom-utils.js';
 import { STATUS_LABEL, STATUS_GROUPS } from './status-labels.js';
 import { calcApprovalDeadline, calcEffectiveDeadline, leadExtraFor, formatDate } from './intake-shared.js';
@@ -178,7 +178,7 @@ async function initProjectHub(userId, { openGalleryOnLoad = false } = {}) {
   // the staff-corrected event date; the original intake is the fallback.
   const approvalIso = (p) => calcApprovalDeadline(p.customer_info?.event_date || p.order_intakes?.[0]?.event_date, leadExtraFor(p.customer_info?.country || p.order_intakes?.[0]?.country))?.iso || null;
   const localIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  const DONE = ['approved', 'sent_to_print'];
+  const DONE = ['approved', 'sent_to_print', 'shipped'];
 
   function matchesDue(p) {
     if (!due) return true;
@@ -288,6 +288,25 @@ async function initProjectHub(userId, { openGalleryOnLoad = false } = {}) {
   // ── List / Board toggle (staff/admin only) ────────────────
   const isStaff = role === 'staff' || role === 'admin';
   const board = isStaff ? createBoard(document.getElementById('boardRoot')) : null;
+
+  // Staff: copy the public Prestige line-up URL (key = prestige_portal.schedule_token).
+  if (isStaff) {
+    const linkBtn = document.getElementById('prestigeLinkBtn');
+    linkBtn.style.display = '';
+    linkBtn.addEventListener('click', async () => {
+      const label = linkBtn.innerHTML;
+      try {
+        const token = await loadPrestigeScheduleToken();
+        if (!token) throw new Error('no token');
+        await navigator.clipboard.writeText(`${window.location.origin}/prestige-schedule?key=${token}`);
+        linkBtn.textContent = 'Link copied';
+      } catch (err) {
+        console.error(err);
+        linkBtn.textContent = 'Could not copy';
+      }
+      setTimeout(() => { linkBtn.innerHTML = label; }, 2000);
+    });
+  }
   let boardMode = false;
 
   // Status/deadline filters on the board look at the linked Studio project's design status for the
