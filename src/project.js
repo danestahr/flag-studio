@@ -10,7 +10,7 @@ import { FLAGS, LISTED_FLAGS } from './data.js';
 import { loadAllFlags } from './svgLoader.js';
 import { hydrateFlagStateForProject, buildFlagsPrintZip } from './flags/print-export.js';
 import { toast } from './toast.js';
-import { esc } from './dom-utils.js';
+import { esc, trackingLinkHtml } from './dom-utils.js';
 import { calcEffectiveDeadline, leadExtraFor, formatDate } from './intake-shared.js';
 import { confirmPrestigeSend } from './prestige-send-modal.js';
 import { STATUS_LABEL, deliveryLineHtml } from './status-labels.js';
@@ -255,7 +255,7 @@ function renderToolCardStatus(t) {
   const activeStep = designHasVariations(t.productType, cfg) ? 3 : 2;
   const stepLinks = STEP_SECTIONS[t.productType].map((s, i) => {
     const n = i + 1;
-    const done = n < activeStep || (n === 3 && cfg.status === 'sent_to_print');
+    const done = n < activeStep || (n === 3 && ['sent_to_print', 'shipped'].includes(cfg.status));
     const state = (n === activeStep ? ' active' : '') + (done ? ' done' : '');
     return `
     <a class="step-item${state}" href="${esc(s.href(pid))}" title="${esc(s.label)}">
@@ -471,10 +471,12 @@ function fillPrestigeReceived() {
 // separate, non-automated print process, so there's nothing to resend.
 function renderPrintSection(productType, status, cfg) {
   const el = document.getElementById(`printSection-${productType}`);
+  // Shipped (flags only) = Prestige added a tracking number; it can still be resent, and stays shipped.
+  const sentOut = status === 'sent_to_print' || status === 'shipped';
   const label = productType === 'flags'
-    ? (status === 'sent_to_print' ? 'Resend to Prestige Flag' : 'Send to Prestige Flag')
+    ? (sentOut ? 'Resend to Prestige Flag' : 'Send to Prestige Flag')
     : 'Mark sent to print';
-  const show = status === 'approved' || (status === 'sent_to_print' && productType === 'flags');
+  const show = status === 'approved' || (sentOut && productType === 'flags');
   if (!show) {
     // Prestige may have downloaded a file even when the design isn't
     // approved / sent (e.g. a prepared page, or an order sent outside the app),
@@ -495,7 +497,8 @@ function renderPrintSection(productType, status, cfg) {
   el.innerHTML = `
     <hr class="tool-card-divider">
     ${approverText ? `<div style="font-size:12px;color:var(--gray-400)">${approverText}</div>` : ''}
-    ${status === 'sent_to_print' ? `<div id="printMeta-${productType}" style="font-size:12px;color:var(--gray-400)"></div>` : ''}
+    ${status === 'shipped' && _project?.flag_tracking_number ? `<div style="font-size:12px;color:var(--gray-400)">Tracking #: ${trackingLinkHtml(_project.flag_tracking_number)}</div>` : ''}
+    ${sentOut ? `<div id="printMeta-${productType}" style="font-size:12px;color:var(--gray-400)"></div>` : ''}
     <button class="btn primary block" onclick="window.confirmMarkSentToPrint('${productType}')">${esc(label)}</button>
     ${productType === 'flags' && status === 'approved' ? `<button class="btn block" onclick="window.markSentToPrestigeManually()" title="Files were sent to Prestige outside the app - record it without emailing them">Mark as complete</button>` : ''}
     ${productType === 'flags' ? `<div id="prestigeReceived" style="font-size:12px;color:var(--gray-400)"></div>` : ''}
@@ -506,7 +509,7 @@ function renderPrintSection(productType, status, cfg) {
 
   // Fetched separately (not awaited) so the button itself renders instantly
   // - the timestamp just fills in a beat later once the query resolves.
-  if (status === 'sent_to_print') {
+  if (sentOut) {
     loadLatestPrintAction(pid, productType).then(action => {
       if (!action?.created_at) return;
       const metaEl = document.getElementById(`printMeta-${productType}`);
@@ -546,6 +549,8 @@ async function renderCustomerDesignBody(t, cfg, status) {
     body.innerHTML = `Approved — your order is being prepared for print.${approvedByLine(cfg)}`;
   } else if (status === 'sent_to_print') {
     body.innerHTML = `Sent to print.${approvedByLine(cfg)}`;
+  } else if (status === 'shipped') {
+    body.innerHTML = `Shipped${_project?.flag_tracking_number ? ` — tracking # ${trackingLinkHtml(_project.flag_tracking_number)}` : ''}.${approvedByLine(cfg)}`;
   }
 }
 
@@ -1159,7 +1164,6 @@ window.markSentToPrestigeManually = async function () {
 // enough that a separate explain-and-confirm step would be redundant.
 window.confirmMarkSentToPrint = async function (productType) {
   const status = cfgFor(productType)?.status || 'draft';
-  const resend = status === 'sent_to_print';
   const ok = productType === 'flags'
     ? await confirmPrestigeSend()
     : window.confirm('Mark this design as sent to print?');

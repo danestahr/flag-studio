@@ -247,10 +247,10 @@ window.sendToPrestige = async function () {
     await sendPrestigeOrder(S.projectId, S.projectName || 'Flag Order', zipBlob, { designHash, summaryPdf });
     // Keep the design status in step with the project overview's send button:
     // an approved (or already-sent) design becomes/stays sent_to_print.
-    if (['approved', 'sent_to_print'].includes(S.projectStatus)) {
+    if (['approved', 'sent_to_print', 'shipped'].includes(S.projectStatus)) {
       try {
         await adminMarkDesignSentToPrint(S.projectId, 'flags');
-        S.projectStatus = 'sent_to_print';
+        if (S.projectStatus !== 'shipped') S.projectStatus = 'sent_to_print';
         const pill = document.querySelector('#statusSection .status-pill');
         if (pill) { pill.className = `status-pill status-${S.projectStatus}`; pill.textContent = STATUS_LABEL[S.projectStatus] || S.projectStatus; }
       } catch (e) {

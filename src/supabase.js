@@ -946,11 +946,11 @@ export async function loadLatestPrestigeDownload(projectId) {
 
 // Public download page backend. Without `download` returns metadata only; with
 // it, logs the download and returns { url } (see prestige-download function).
-export async function prestigeDownload(id, download = false) {
+async function prestigeCall(payload) {
   const res = await fetch(`${SUPABASE_URL}/functions/v1/prestige-download`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
-    body: JSON.stringify({ id, download }),
+    body: JSON.stringify(payload),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
@@ -958,6 +958,48 @@ export async function prestigeDownload(id, download = false) {
   // dev), which a browser can't reach - keep only path+query and use ours.
   if (body.url) { const u = new URL(body.url); body.url = `${SUPABASE_URL}${u.pathname}${u.search}`; }
   return body;
+}
+
+// `ref` is an order id, or { projectId } for a project that may not have an order yet.
+const refOf = ref => (typeof ref === 'string' ? { id: ref } : ref);
+export const prestigeDownload = (ref, download = false) => prestigeCall({ ...refOf(ref), download });
+
+// Short-lived signed URL for the Order Summary PDF kept with the order.
+export const prestigeSummaryUrl = ref => prestigeCall({ ...refOf(ref), summary: true });
+
+// Saves/edits the flags tracking number ('' removes it). The server moves the design
+// to Shipped (or back to Ordered when removed) and returns the refreshed page metadata.
+export const setPrestigeTracking = (ref, tracking) => prestigeCall({ ...refOf(ref), setTracking: true, tracking });
+
+// Line-up of flag projects for the public Prestige schedule page (key = access token).
+export async function prestigeSchedule(key) {
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/prestige-schedule`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
+    body: JSON.stringify({ key }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  return body.projects;
+}
+
+// Tracking number from the line-up page ('' removes it); returns { status, trackingNumber }.
+export async function setPrestigeScheduleTracking(key, projectId, tracking) {
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/prestige-schedule`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
+    body: JSON.stringify({ key, setTracking: true, projectId, tracking }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  return body;
+}
+
+// Staff only (RLS): the access token behind /prestige-schedule?key=...
+export async function loadPrestigeScheduleToken() {
+  const { data, error } = await supabase.from('prestige_portal').select('schedule_token').limit(1).maybeSingle();
+  if (error) throw error;
+  return data?.schedule_token ?? null;
 }
 
 // Reports the outcome of a download attempt: event 'complete' logs a download,

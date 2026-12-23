@@ -2,6 +2,7 @@ import { logEmail } from '../_shared/email-log.ts';
 import { encode as base64Encode } from 'https://deno.land/std@0.168.0/encoding/base64.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { wrapEmailHtml, ctaButton, linkFallback, esc } from '../_shared/email-layout.ts';
+import { inHandDateIso, isRush } from '../_shared/prestige-dates.ts';
 
 // SENDGRID_API_KEY_2 is the current key; SENDGRID_API_KEY is kept as a fallback
 // during rotation and can be removed once SENDGRID_API_KEY_2 is confirmed live everywhere.
@@ -59,18 +60,6 @@ async function projectExists(projectId: string): Promise<boolean> {
   return Array.isArray(rows) && rows.length > 0;
 }
 
-// Vendor requires the in-hand date to be 2 business days (Mon-Fri) before the
-// event. Mirrors subtractBusinessDays() in src/orderSummaryPdf.js.
-function subtractBusinessDays(y: number, m: number, d: number, n: number): Date {
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  while (n > 0) {
-    dt.setUTCDate(dt.getUTCDate() - 1);
-    const dow = dt.getUTCDay();
-    if (dow !== 0 && dow !== 6) n--;
-  }
-  return dt;
-}
-
 // Event (delivery) date and shipping country for the project (staff-corrected
 // customer_info first). The date is '' when there isn't one; the country defaults to US.
 async function eventDateAndCountry(projectId: string): Promise<{ iso: string; country: string }> {
@@ -85,27 +74,6 @@ async function eventDateAndCountry(projectId: string): Promise<{ iso: string; co
     iso: /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : '',
     country: row?.customer_info?.country || row?.order_intakes?.[0]?.country || 'US',
   };
-}
-
-// In-hand date (event date - 2 business days) as YYYY-MM-DD, or '' when the
-// project has no event date.
-function inHandDateIso(iso: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
-  if (!m) return '';
-  return subtractBusinessDays(+m[1], +m[2], +m[3], 2).toISOString().slice(0, 10);
-}
-
-// Rush = sent inside the standard approval window: the event (moved back to the
-// preceding Friday if Sat/Sun/Mon) is less than 17 days away, 24 for Canada (an
-// extra week for customs). Mirrors calcEffectiveDeadline() in src/intake-shared.js.
-// Compared in UTC.
-function isRush(iso: string, country = 'US'): boolean {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
-  if (!m) return false;
-  const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
-  const back = { 6: 1, 0: 2, 1: 3 }[dt.getUTCDay() as 0 | 1 | 6] ?? 0;
-  dt.setUTCDate(dt.getUTCDate() - back - 17 - (country === 'CA' ? 7 : 0));
-  return new Date().toISOString().slice(0, 10) > dt.toISOString().slice(0, 10);
 }
 
 serve(async (req) => {
@@ -179,6 +147,20 @@ serve(async (req) => {
       });
     }
 
+    // Keep the Order Summary PDF too, so the landing page can offer it (the email only attaches it).
+    // A send without one clears the link rather than leaving a stale summary behind.
+    let summaryPath: string | null = null;
+    if (summaryBuffer) {
+      const sp = `${prestigePrefix}${Date.now()}-${crypto.randomUUID().slice(0, 8)}-summary.pdf`;
+      const sRes = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${sp}`, {
+        method: 'POST',
+        headers: { ...storageHeaders, 'Content-Type': 'application/pdf' },
+        body: summaryBuffer,
+      });
+      if (sRes.ok) summaryPath = sp;
+      else console.error('summary upload failed', sRes.status, await sRes.text());
+    }
+
     const { iso: eventIso, country } = await eventDateAndCountry(projectId);
     const inHandIso = inHandDateIso(eventIso);
     const { variationCount, flagCount } = await flagCounts(projectId);
@@ -186,6 +168,8 @@ serve(async (req) => {
       storage_path: path, filename, size_bytes: zipBytes,
       variation_count: variationCount, flag_count: flagCount, in_hand_date: inHandIso || null,
       design_hash: designHash,
+      // A prepare-only rebuild carries no summary: leave the existing one in place.
+      ...(summaryBuffer || !prepareOnly ? { summary_path: summaryPath } : {}),
     };
     // One order per project, rebuilt in place by Prepare/Update/Publish/Send so
     // the link stays the same forever and always serves the latest files - the
@@ -194,7 +178,7 @@ serve(async (req) => {
     // the download page just shows its "newer version" banner), and a Send
     // re-emails the same link and bumps sent_at.
     const existing = (await (await fetch(
-      `${SUPABASE_URL}/rest/v1/prestige_orders?project_id=eq.${projectId}&select=id,storage_path&order=created_at.desc&limit=1`,
+      `${SUPABASE_URL}/rest/v1/prestige_orders?project_id=eq.${projectId}&select=id,storage_path,summary_path&order=created_at.desc&limit=1`,
       { headers: storageHeaders },
     )).json().catch(() => []))?.[0];
     const orderRes = existing
@@ -222,6 +206,12 @@ serve(async (req) => {
       await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${existing.storage_path}`, {
         method: 'DELETE', headers: storageHeaders,
       }).catch(err => console.error('old zip cleanup failed', err));
+    }
+
+    if (existing?.summary_path && (summaryBuffer || !prepareOnly) && existing.summary_path !== summaryPath) {
+      await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${existing.summary_path}`, {
+        method: 'DELETE', headers: storageHeaders,
+      }).catch(err => console.error('old summary cleanup failed', err));
     }
 
     // Permanent landing page link (no expiry). Origin comes from the client;
@@ -274,7 +264,7 @@ serve(async (req) => {
         reply_to: { email: FROM_EMAIL, name: FROM_NAME },
         tracking_settings: { click_tracking: { enable: false } },
         // Echoed back on Event Webhook events so sendgrid-events can alert on a bounce.
-        custom_args: { kind: 'prestige-order', project_id: projectId, order_id: String(orderId) },
+        custom_args: { kind: 'prestige-order', project_id: projectId, order_id: String(orderId), origin },
         subject,
         ...(summaryBuffer ? {
           attachments: [{

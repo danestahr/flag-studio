@@ -24,6 +24,7 @@ const STATUSES = [
   { value: 'proof_sent', label: 'Proof sent to client' },
   { value: 'approved', label: 'Approved by client' },
   { value: 'sent_to_print', label: 'Sent to print' },
+  { value: 'shipped', label: 'Shipped (tracking # added by Prestige)' },
 ];
 
 const form = document.getElementById('pdForm');

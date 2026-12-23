@@ -3,6 +3,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { logEmail } from '../_shared/email-log.ts';
 import { wrapEmailHtml, esc } from '../_shared/email-layout.ts';
 import { TEST_TO_EMAIL } from '../_shared/test-to.ts';
+import { inHandDateIso } from '../_shared/prestige-dates.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SENDGRID_API_KEY = Deno.env.get('SENDGRID_API_KEY_2') ?? Deno.env.get('SENDGRID_API_KEY');
@@ -84,6 +85,12 @@ async function notifyDownloaded(
   }
 }
 
+// Newest sent order for a project (the landing page can be opened by project before any order exists).
+async function latestSentOrder(projectId: string) {
+  const rows = await rest(`prestige_orders?project_id=eq.${projectId}&sent_at=not.is.null&select=*&order=sent_at.desc&limit=1`);
+  return rows?.[0] ?? null;
+}
+
 async function loadOrder(id: string) {
   const rows = await rest(`prestige_orders?id=eq.${id}&select=*&limit=1`);
   return rows?.[0] ?? null;
@@ -104,7 +111,7 @@ async function resolveOrder(id: string) {
 // Header/status info shown on the page, mirroring the project overview.
 async function loadProjectInfo(projectId: string) {
   const [proj] = (await rest(
-    `projects?id=eq.${projectId}&select=name,customer_info,profiles(first_name,last_name,email,role),order_intakes(contact_email,event_name)&limit=1`,
+    `projects?id=eq.${projectId}&select=name,flag_tracking_number,customer_info,profiles(first_name,last_name,email,role),order_intakes(contact_email,event_name,event_date)&limit=1`,
   )) ?? [];
   const [cfg] = (await rest(
     `flag_config?project_id=eq.${projectId}&select=status,approved_by_name,approved_by_email,approved_at&limit=1`,
@@ -119,7 +126,10 @@ async function loadProjectInfo(projectId: string) {
     project: proj?.name ?? 'Flag Order',
     creator,
     eventName: proj?.customer_info?.event_name || proj?.order_intakes?.[0]?.event_name || null,
+    eventDate: String(proj?.customer_info?.event_date || proj?.order_intakes?.[0]?.event_date || '').slice(0, 10) || null,
+    exists: !!proj,
     status: cfg?.status ?? null,
+    trackingNumber: proj?.flag_tracking_number ?? null,
     approvedAt: cfg?.approved_at ?? null,
     approvedByName: cfg?.approved_by_name ?? null,
     approvedByEmail: cfg?.approved_by_email ?? null,
@@ -137,11 +147,25 @@ async function loadProjectInfo(projectId: string) {
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
   try {
-    const { id, download, event, stage, error } = await req.json();
-    if (typeof id !== 'string' || !UUID_RE.test(id)) return json({ error: 'Invalid link' }, 400);
+    const { id, projectId, download, summary, setTracking, tracking, event, stage, error } = await req.json();
+    const byProject = typeof id !== 'string' && typeof projectId === 'string' && UUID_RE.test(projectId);
+    if (!byProject && (typeof id !== 'string' || !UUID_RE.test(id))) return json({ error: 'Invalid link' }, 400);
     const isEvent = event === 'complete' || event === 'error';
-    const order = isEvent ? await loadOrder(id) : await resolveOrder(id);
-    if (!order) return json({ error: 'Not found' }, 404);
+    const order = byProject ? await latestSentOrder(projectId) : isEvent ? await loadOrder(id) : await resolveOrder(id);
+    if (!order && !byProject) return json({ error: 'Not found' }, 404);
+    const pid: string = order?.project_id ?? projectId;
+
+    // Opened by project and nothing has been sent yet: status/dates only, no files.
+    if (!order) {
+      if (isEvent || download || summary) return json({ error: 'No files yet' }, 404);
+      const info = await loadProjectInfo(pid);
+      if (!info.exists) return json({ error: 'Not found' }, 404);
+      if (setTracking) return json({ error: 'Not available until the order is sent' }, 409);
+      return json({
+        ...info, versionId: 'none', orderId: null, generatedAt: null, filename: null, sizeBytes: null,
+        variationCount: null, flagCount: null, inHandDate: inHandDateIso(info.eventDate ?? '') || null, hasSummary: false,
+      });
+    }
 
     const meta = {
       ...(await loadProjectInfo(order.project_id)),
@@ -155,6 +179,7 @@ serve(async (req) => {
       variationCount: order.variation_count,
       flagCount: order.flag_count,
       inHandDate: order.in_hand_date,
+      hasSummary: !!order.summary_path,
     };
 
     if (isEvent) {
@@ -184,6 +209,42 @@ serve(async (req) => {
       await notifyDownloaded(order, meta, isError ? failure : undefined);
       return json({ ok: true });
     }
+    // Tracking number: a string saves/edits it, '' removes it. Saving moves the flags design to
+    // Shipped, removing it moves it back to Ordered (prestige_set_flag_tracking); the Pipedrive
+    // field and stage follow from DB triggers. Re-reads the meta so the page sees the new status.
+    if (setTracking) {
+      const value = typeof tracking === 'string' ? tracking.trim() : '';
+      // eslint-disable-next-line no-control-regex
+      if (value.length > 100 || /[\u0000-\u001f\u007f]/.test(value)) return json({ error: 'Invalid tracking number' }, 400);
+      const rpcRes = await fetch(`${SUPABASE_URL}/rest/v1/rpc/prestige_set_flag_tracking`, {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_project_id: pid, tracking: value }),
+      });
+      if (!rpcRes.ok) {
+        console.error('set tracking failed', rpcRes.status, await rpcRes.text());
+        return json({ error: 'Could not save tracking number' }, 500);
+      }
+      return json({ ...meta, ...(await loadProjectInfo(order.project_id)) });
+    }
+
+    // Order Summary PDF (kept at send time; absent on older orders).
+    if (summary) {
+      if (!order.summary_path) return json({ error: 'No summary available' }, 404);
+      const sRes = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/${BUCKET}/${order.summary_path}`, {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expiresIn: SIGNED_URL_TTL_SECONDS }),
+      });
+      if (!sRes.ok) {
+        console.error('summary sign failed', sRes.status, await sRes.text());
+        return json({ error: 'Could not prepare summary' }, 500);
+      }
+      const { signedURL: sUrl } = await sRes.json();
+      const sName = `${String(meta.project).replace(/[^a-zA-Z0-9_\- ]/g, '_')} - Order Summary.pdf`;
+      return json({ ...meta, url: `${SUPABASE_URL}/storage/v1${sUrl}&download=${encodeURIComponent(sName)}` });
+    }
+
     if (!download) return json(meta);
 
     const signRes = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/${BUCKET}/${order.storage_path}`, {

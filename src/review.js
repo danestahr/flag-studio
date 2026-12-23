@@ -373,7 +373,7 @@ function collapseHsCard(card, v) {
 // the design already has variations. Without this, a project with (say)
 // flags proof_sent but hole signs still mid-draft would show a Hole Signs
 // tab the client was never actually invited to review.
-const SENT_FOR_REVIEW_STATUSES = ['proof_sent', 'needs_changes', 'approved', 'sent_to_print'];
+const SENT_FOR_REVIEW_STATUSES = ['proof_sent', 'needs_changes', 'approved', 'sent_to_print', 'shipped'];
 function isSentForReview(status) { return SENT_FOR_REVIEW_STATUSES.includes(status); }
 
 // Shared by renderPage (drives the locked/approved UI per tab) and the
