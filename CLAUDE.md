@@ -20,6 +20,7 @@ Each HTML file is a Vite entry point with its own JS module:
 | `hole-signs.html` | `hs/app.js` | Hole sign designer |
 | `project.html` | `project.js` | Project overview + export downloads |
 | `review.html` | `review.js` | Customer-facing proof review |
+| `email-log.html` | `email-log.js` | Staff view of `email_log` with SendGrid delivery status |
 | `order.html` | `order.js` | Order intake form |
 | `upload-logos.html` | `upload-logos.js` | Public post-order logo upload (no login required) |
 

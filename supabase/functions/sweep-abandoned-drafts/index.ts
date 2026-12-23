@@ -1,3 +1,4 @@
+import { logEmail } from '../_shared/email-log.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 
 // SENDGRID_API_KEY_2 is the current key; SENDGRID_API_KEY is kept as a fallback
@@ -77,7 +78,7 @@ function buildWarningText(p: { recipientName: string; projectName: string; proje
   ].join('\n');
 }
 
-async function sendWarningEmail(p: { email: string; recipientName: string; projectName: string; projectUrl: string }) {
+async function sendWarningEmail(p: { projectId: string; email: string; recipientName: string; projectName: string; projectUrl: string }) {
   const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
     method: 'POST',
     headers: { Authorization: `Bearer ${SENDGRID_API_KEY}`, 'Content-Type': 'application/json' },
@@ -92,7 +93,12 @@ async function sendWarningEmail(p: { email: string; recipientName: string; proje
       ],
     }),
   });
-  if (!res.ok) throw new Error(`SendGrid failed: ${res.status} ${await res.text()}`);
+  const err = res.ok ? undefined : await res.text();
+  await logEmail({
+    kind: 'draft-removal-warning', projectId: p.projectId, recipient: p.email,
+    ok: res.ok, httpStatus: res.status, error: err, messageId: res.headers.get('x-message-id'),
+  });
+  if (!res.ok) throw new Error(`SendGrid failed: ${res.status} ${err}`);
 }
 
 async function removeStoragePaths(paths: string[]) {
@@ -120,6 +126,7 @@ async function runWarnPhase() {
   for (const c of candidates) {
     try {
       await sendWarningEmail({
+        projectId: c.id,
         email: c.owner_email,
         recipientName: c.owner_name,
         projectName: c.name || 'Untitled',

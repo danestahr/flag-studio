@@ -79,7 +79,7 @@ async function notifyDownloaded(
     });
     const err = res.ok ? undefined : await res.text();
     if (err) console.error('download notify failed', res.status, err);
-    await logEmail({ kind, projectId: order.project_id, recipient: to, ok: res.ok, httpStatus: res.status, error: err });
+    await logEmail({ kind, projectId: order.project_id, recipient: to, ok: res.ok, httpStatus: res.status, error: err, messageId: res.headers.get('x-message-id') });
   } catch (e) {
     console.error('download notify threw', e);
   }

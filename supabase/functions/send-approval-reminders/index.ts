@@ -141,6 +141,7 @@ async function sendReminder(c: Candidate): Promise<boolean> {
     ok: res.ok,
     httpStatus: res.status,
     error: err,
+    messageId: res.headers.get('x-message-id'),
   });
   if (!res.ok) throw new Error(`SendGrid failed: ${res.status} ${err}`);
   return true;

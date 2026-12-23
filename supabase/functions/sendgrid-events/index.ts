@@ -50,6 +50,32 @@ async function recordDelivery(e: SgEvent): Promise<void> {
 
 const TRACKED_EVENTS = new Set([...PROBLEM_EVENTS, 'delivered']);
 
+// Records the outcome on the matching email_log row, for every kind of email.
+// sg_message_id is the send response's x-message-id plus a suffix after the first
+// dot. Emails that aren't logged (e.g. password resets) match no row.
+async function recordEmailLog(e: SgEvent): Promise<void> {
+  const status = STATUS_BY_EVENT[String(e.event)];
+  const messageId = String(e.sg_message_id ?? '').split('.')[0];
+  if (!status || !/^[\w-]+$/.test(messageId)) return;
+  // `deferred` never overwrites a final outcome (events can arrive out of order).
+  const guard = status === 'deferred' ? '&or=(delivery_status.is.null,delivery_status.eq.deferred)' : '';
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/email_log?message_id=eq.${messageId}${guard}`, {
+      method: 'PATCH',
+      headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        delivery_status: status,
+        delivery_detail: status === 'delivered' ? null : `${e.status ?? ''} ${String(e.reason ?? e.response ?? '')}`.trim().slice(0, 1000) || null,
+        delivery_updated_at: new Date(e.timestamp ? e.timestamp * 1000 : Date.now()).toISOString(),
+      }),
+      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+    });
+    if (!res.ok) console.error('email_log delivery update failed', res.status, await res.text());
+  } catch (err) {
+    console.error('email_log delivery update threw', err);
+  }
+}
+
 const UUID = /^[0-9a-f-]{36}$/i;
 
 async function selectOne(query: string): Promise<any> {
@@ -154,6 +180,8 @@ interface SgEvent {
   order_id?: string;
   origin?: string;     // app origin at send time, for the project link
   sent_at?: string;    // when this particular message was sent
+  sg_message_id?: string;
+  response?: string;   // the receiving server's reply (deferred/delivered)
 }
 
 serve(async (req) => {
@@ -169,6 +197,8 @@ serve(async (req) => {
   } catch {
     return new Response('Bad request', { status: 400 });
   }
+
+  for (const e of events) await recordEmailLog(e);
 
   const tracked = events.filter(e => e.kind === PRESTIGE_KIND && TRACKED_EVENTS.has(String(e.event)));
   for (const e of tracked) {
@@ -214,8 +244,13 @@ serve(async (req) => {
         content: [{ type: 'text/plain', value: text }, { type: 'text/html', value: html }],
       }),
     });
+    const alertError = res.ok ? undefined : await res.text();
+    await logEmail({
+      kind: 'prestige-delivery-alert', projectId: e.project_id, recipient: ALERT_TO,
+      ok: res.ok, httpStatus: res.status, error: alertError, messageId: res.headers.get('x-message-id'),
+    });
     if (!res.ok) {
-      console.error('alert send failed', res.status, await res.text());
+      console.error('alert send failed', res.status, alertError);
       // Non-2xx makes SendGrid retry the batch, so the alert isn't lost.
       return new Response('Alert failed', { status: 500 });
     }
