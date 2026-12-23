@@ -26,6 +26,7 @@ import { renderEditRequestsPanel } from '../edit-requests-panel.js';
 import { renderLogoTray } from '../logo-tray.js';
 import { renderVariationList, refreshVariationThumbs } from '../variation-list.js';
 import { renderCanvasPanel } from '../canvas-panel.js';
+import { setupFlagUndo, recordFlagChange, UNDO_REDO_HTML } from './undo.js';
 import { refreshImageBoxClips } from '../image-box.js';
 
 let isDirty = false;
@@ -86,6 +87,7 @@ window.veEyedropper = async function (zoneId) {
 };
 
 function markDirty() {
+  recordFlagChange();
   isDirty = true;
   document.getElementById('saveDesignsBtn')?.classList.add('dirty');
 }
@@ -304,6 +306,7 @@ const flagCanvas = renderCanvasPanel(document.getElementById('flagCanvasPanel'),
   wrapId: 'flagZoomWrap',
   zoomValueId: 'flagZoomValue',
   zoomResetId: 'flagZoomReset',
+  undoRedoHtml: UNDO_REDO_HTML,
   // follows the active variation's flag (v2 print flags are 20:13.5, legacy 7519:4669)
   aspect: () => canvasAspect(getVarFlag(S.variations.find(v => v.id === S.activeVarId))),
   getZoom: () => _flagZoom,
@@ -1682,6 +1685,10 @@ try {
   if (_hashId && S.variations.some(v => v.id === _hashId)) S.activeVarId = _hashId;
 
   setupVariations();
+  setupFlagUndo({
+    persist: () => window.saveDraft(),
+    onRestore: () => { setupVariations(); },
+  });
   if (_hashId) {
     requestAnimationFrame(() => {
       document.querySelector('.var-card.active')?.scrollIntoView({ behavior: 'smooth', block: 'center' });

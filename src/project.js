@@ -3,13 +3,14 @@ import './icons.js';
 import { requireAuth, isStaffOrAdmin } from './auth.js';
 import { loadProject, loadFlagConfig, loadHoleSignConfig, loadOrderIntake,
          updateProject, deleteProject, upsertCustomerInfo,
-         submitDesignForReview, adminRequestDesignChanges, adminReopenDesignReview, adminCancelDesignCompletion, adminSendDesignProof, adminMarkDesignSentToPrint,
+         submitDesignForReview, adminRequestDesignChanges, adminReopenDesignReview, adminCancelDesignCompletion, adminSendDesignProof, resolveFeedback, adminMarkDesignSentToPrint,
          sendProofReady, loadLatestEmailFailure, loadLatestChangeNote, loadLatestPrintAction, sendPrestigeOrder, loadLatestPrestigeOrder, currentFlagDesignHash, loadLatestPrestigeDownload, loadLatestPrestigeDownloadError,
          pipedriveSearchDeals, pipedriveGetDeal, pipedriveLinkDeal, loadLatestPipedriveSync, pipedriveMoveDeal } from './supabase.js';
 import { FLAGS, LISTED_FLAGS } from './data.js';
 import { loadAllFlags } from './svgLoader.js';
 import { hydrateFlagStateForProject, buildFlagsPrintZip } from './flags/print-export.js';
-import { esc } from './dom-utils.js';
+import { toast } from './toast.js';
+import { esc, trackingLinkHtml } from './dom-utils.js';
 import { calcEffectiveDeadline, leadExtraFor, formatDate } from './intake-shared.js';
 import { confirmPrestigeSend } from './prestige-send-modal.js';
 import { STATUS_LABEL, deliveryLineHtml } from './status-labels.js';
@@ -254,7 +255,7 @@ function renderToolCardStatus(t) {
   const activeStep = designHasVariations(t.productType, cfg) ? 3 : 2;
   const stepLinks = STEP_SECTIONS[t.productType].map((s, i) => {
     const n = i + 1;
-    const done = n < activeStep || (n === 3 && cfg.status === 'sent_to_print');
+    const done = n < activeStep || (n === 3 && ['sent_to_print', 'shipped'].includes(cfg.status));
     const state = (n === activeStep ? ' active' : '') + (done ? ' done' : '');
     return `
     <a class="step-item${state}" href="${esc(s.href(pid))}" title="${esc(s.label)}">
@@ -470,10 +471,12 @@ function fillPrestigeReceived() {
 // separate, non-automated print process, so there's nothing to resend.
 function renderPrintSection(productType, status, cfg) {
   const el = document.getElementById(`printSection-${productType}`);
+  // Shipped (flags only) = Prestige added a tracking number; it can still be resent, and stays shipped.
+  const sentOut = status === 'sent_to_print' || status === 'shipped';
   const label = productType === 'flags'
-    ? (status === 'sent_to_print' ? 'Resend to Prestige Flag' : 'Send to Prestige Flag')
+    ? (sentOut ? 'Resend to Prestige Flag' : 'Send to Prestige Flag')
     : 'Mark sent to print';
-  const show = status === 'approved' || (status === 'sent_to_print' && productType === 'flags');
+  const show = status === 'approved' || (sentOut && productType === 'flags');
   if (!show) {
     // Prestige may have downloaded a file even when the design isn't
     // approved / sent (e.g. a prepared page, or an order sent outside the app),
@@ -494,7 +497,8 @@ function renderPrintSection(productType, status, cfg) {
   el.innerHTML = `
     <hr class="tool-card-divider">
     ${approverText ? `<div style="font-size:12px;color:var(--gray-400)">${approverText}</div>` : ''}
-    ${status === 'sent_to_print' ? `<div id="printMeta-${productType}" style="font-size:12px;color:var(--gray-400)"></div>` : ''}
+    ${status === 'shipped' && _project?.flag_tracking_number ? `<div style="font-size:12px;color:var(--gray-400)">Tracking #: ${trackingLinkHtml(_project.flag_tracking_number)}</div>` : ''}
+    ${sentOut ? `<div id="printMeta-${productType}" style="font-size:12px;color:var(--gray-400)"></div>` : ''}
     <button class="btn primary block" onclick="window.confirmMarkSentToPrint('${productType}')">${esc(label)}</button>
     ${productType === 'flags' && status === 'approved' ? `<button class="btn block" onclick="window.markSentToPrestigeManually()" title="Files were sent to Prestige outside the app - record it without emailing them">Mark as complete</button>` : ''}
     ${productType === 'flags' ? `<div id="prestigeReceived" style="font-size:12px;color:var(--gray-400)"></div>` : ''}
@@ -505,7 +509,7 @@ function renderPrintSection(productType, status, cfg) {
 
   // Fetched separately (not awaited) so the button itself renders instantly
   // - the timestamp just fills in a beat later once the query resolves.
-  if (status === 'sent_to_print') {
+  if (sentOut) {
     loadLatestPrintAction(pid, productType).then(action => {
       if (!action?.created_at) return;
       const metaEl = document.getElementById(`printMeta-${productType}`);
@@ -545,6 +549,8 @@ async function renderCustomerDesignBody(t, cfg, status) {
     body.innerHTML = `Approved — your order is being prepared for print.${approvedByLine(cfg)}`;
   } else if (status === 'sent_to_print') {
     body.innerHTML = `Sent to print.${approvedByLine(cfg)}`;
+  } else if (status === 'shipped') {
+    body.innerHTML = `Shipped${_project?.flag_tracking_number ? ` — tracking # ${trackingLinkHtml(_project.flag_tracking_number)}` : ''}.${approvedByLine(cfg)}`;
   }
 }
 
@@ -1045,7 +1051,11 @@ window.sendProofToClient = async function (productType) {
     // admin_send_design_proof only accepts submitted/needs_changes/proof_sent.
     if (status === 'draft') await submitDesignForReview(pid, productType);
     const token = await adminSendDesignProof(pid, productType);
-    const reviewUrl = `${window.location.origin}/review?token=${token}`;
+    // Sending the proof reopens the design for the client: mark the edit
+    // requests they sent as addressed so review.html stops showing the
+    // "designer is reviewing your notes" holding screen.
+    await resolveFeedback(pid, productType).catch(err => console.warn('resolveFeedback failed', err));
+    const reviewUrl = `${window.location.origin}/review?token=${token}&tab=${productType === 'flags' ? 'flags' : 'hole-signs'}`;
     const contact = contactInfo();
     let emailProblem = '';
     if (!contact.email) {
@@ -1092,10 +1102,9 @@ function extractSendGridMessage(raw) {
 
 window.copyReviewLink = function (productType) {
   if (!_project?.share_token) return;
-  const url = `${window.location.origin}/review?token=${_project.share_token}`;
+  const url = `${window.location.origin}/review?token=${_project.share_token}&tab=${productType === 'flags' ? 'flags' : 'hole-signs'}`;
   navigator.clipboard.writeText(url).then(() => {
-    setReviewPanelStatus(productType, 'Link copied!');
-    setTimeout(() => setReviewPanelStatus(productType, ''), 2000);
+    toast.success('Review link copied');
   });
 };
 
@@ -1110,13 +1119,22 @@ window.copyReviewLink = function (productType) {
 // status/variation count while copying the link.
 window.refreshProjectStatus = async function (productType) {
   try {
+    // Update = "the design is ready again": reopen it for the client. Only
+    // from needs_changes/proof_sent - a first send still goes through
+    // Send proof so the email goes out.
+    const status = cfgFor(productType)?.status;
+    if (status === 'needs_changes' || status === 'proof_sent') {
+      await adminSendDesignProof(pid, productType);
+      await resolveFeedback(pid, productType);
+    }
     await loadProjectData();
     renderToolCards();
-    setReviewPanelStatus(productType, 'Updated with the latest design.');
-    setTimeout(() => setReviewPanelStatus(productType, ''), 2000);
+    setReviewPanelStatus(productType, '');
+    toast.success('Updated', { message: 'The review link now shows the latest design.' });
   } catch (err) {
     console.error('Failed to refresh project status', err);
-    setReviewPanelStatus(productType, 'Could not refresh — try again.');
+    setReviewPanelStatus(productType, '');
+    toast.error('Could not refresh', { message: 'Please try again.' });
   }
 };
 
@@ -1146,7 +1164,6 @@ window.markSentToPrestigeManually = async function () {
 // enough that a separate explain-and-confirm step would be redundant.
 window.confirmMarkSentToPrint = async function (productType) {
   const status = cfgFor(productType)?.status || 'draft';
-  const resend = status === 'sent_to_print';
   const ok = productType === 'flags'
     ? await confirmPrestigeSend()
     : window.confirm('Mark this design as sent to print?');

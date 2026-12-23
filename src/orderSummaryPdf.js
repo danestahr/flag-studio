@@ -84,7 +84,7 @@ async function loadApproverInfo(projectId, productType) {
     .select('status, approved_by_name, approved_by_email')
     .eq('project_id', projectId)
     .maybeSingle();
-  if (!data || (data.status !== 'approved' && data.status !== 'sent_to_print')) return null;
+  if (!data || !['approved', 'sent_to_print', 'shipped'].includes(data.status)) return null;
   if (!data.approved_by_name && !data.approved_by_email) return null;
   return { name: data.approved_by_name, email: data.approved_by_email };
 }

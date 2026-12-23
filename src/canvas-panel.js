@@ -205,6 +205,8 @@ export function renderCanvasPanel(container, {
   canvasContentHtml = '',
   description = '',
   zoomHint = '⌘ + scroll to zoom',
+  // Optional HTML (undo/redo buttons) placed to the left of the zoom readout.
+  undoRedoHtml = '',
 }) {
   if (!container) return null;
   // When the face toggle is shown (flags' Variations step — the only caller
@@ -249,6 +251,7 @@ export function renderCanvasPanel(container, {
     <div class="canvas-panel-footer">
       <div class="canvas-bleed-hint">${esc(description)}</div>
       <div class="canvas-zoom-row">
+        ${undoRedoHtml}
         <span class="canvas-zoom-value" id="${zoomValueId}">100%</span>
         <button class="canvas-zoom-reset" id="${zoomResetId}" type="button" style="display:none">Reset</button>
         <span class="canvas-zoom-hint">${esc(zoomHint)}</span>
