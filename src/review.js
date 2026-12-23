@@ -526,6 +526,12 @@ function renderPage(project) {
     ? `<div class="rv-approved-by">Approved by ${esc(approverName || '')}${approverEmail ? ` (${esc(approverEmail)})` : ''}</div>`
     : '';
 
+  // Staff's note for the proof currently out for review (also in the email).
+  const proofNote = approvedCfg?.status === 'proof_sent' ? approvedCfg.proof_note : '';
+  const proofNoteHtml = proofNote
+    ? `<div class="rv-proof-note"><div class="rv-field-label">A note from your designer</div><div class="rv-proof-note-text">${esc(proofNote)}</div></div>`
+    : '';
+
   // The name/email/general-note fields stay single, project-wide values
   // (only freeze once truly everything is locked) — unlike the instructions
   // banner, there's only ever one reviewer identity regardless of which tab
@@ -574,6 +580,7 @@ function renderPage(project) {
       </div>`}
       ${tabsHtml}
       ${activeRevising ? confirmCardHtml('Your notes are being reviewed', "The designer is reviewing your notes and will let you know when they're ready for review.") : activeApproved ? `${confirmCardHtml('Approved', 'This design will be sent to print.')}${approvedByHtml}` : `<div class="rv-info-section">
+        ${proofNoteHtml}
         <div class="rv-instructions${instructionsClass}">${instructionsText}</div>
         ${nameRow}
       </div>`}

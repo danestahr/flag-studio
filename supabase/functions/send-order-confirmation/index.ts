@@ -1,3 +1,4 @@
+import { approvalTime } from '../_shared/approval-time.ts';
 import { logEmail } from '../_shared/email-log.ts';
 import { testRedirect } from '../_shared/test-to.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
@@ -91,6 +92,9 @@ function calcApprovalDeadline(eventDateIso: string, country?: string): { iso: st
   else if (dow === 0) deadline.setDate(deadline.getDate() - 2); // Sun → Fri
   else if (dow === 1) deadline.setDate(deadline.getDate() - 3); // Mon → Fri
   deadline.setDate(deadline.getDate() - daysBefore(country));
+  // Never a weekend: move to the Friday before.
+  if (deadline.getDay() === 6) deadline.setDate(deadline.getDate() - 1);
+  else if (deadline.getDay() === 0) deadline.setDate(deadline.getDate() - 2);
 
   const iso = `${deadline.getFullYear()}-${String(deadline.getMonth() + 1).padStart(2, '0')}-${String(deadline.getDate()).padStart(2, '0')}`;
   const display = deadline.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
@@ -158,11 +162,11 @@ function buildHtml(p: OrderPayload): string {
       <p style="margin:0 0 4px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:${deadlineColor};">
         ${isUrgent ? '⚠ ' : ''}Artwork Approval Deadline
       </p>
-      <p style="margin:0 0 8px;font-size:20px;font-weight:700;color:${deadlineColor};">${esc(deadline.display)}</p>
+      <p style="margin:0 0 8px;font-size:20px;font-weight:700;color:${deadlineColor};">${esc(deadline.display)} at ${approvalTime(deadline.iso)}</p>
       <p style="margin:0;font-size:13px;color:#666;line-height:1.5;">
-        Final artwork must be approved by this date to avoid rush fees. This is ${daysBefore(p.shipping?.country)} days before your delivery date${
+        Final artwork must be approved by this date and time to avoid rush fees. This is ${daysBefore(p.shipping?.country)} days before your delivery date${
           [0, 1, 6].includes(new Date(p.eventDate + 'T00:00:00').getDay()) ? ' (counted from the Friday before your delivery date, since it falls on a weekend or Monday)' : ''
-        }.
+        }; a deadline that would fall on a weekend moves to the Friday before.
       </p>
     </div>` : ''}
 
@@ -237,8 +241,8 @@ function buildText(p: OrderPayload): string {
 
   if (deadline) {
     lines.push(
-      `Artwork approval deadline: ${deadline.display}`,
-      `(${daysBefore(p.shipping?.country)} days before your delivery date; final artwork must be approved by this date to avoid rush fees.)`,
+      `Artwork approval deadline: ${deadline.display} at ${approvalTime(deadline.iso)}`,
+      `(${daysBefore(p.shipping?.country)} days before your delivery date; final artwork must be approved by this date and time to avoid rush fees.)`,
       '',
     );
   }
@@ -330,7 +334,7 @@ serve(async (req) => {
       }),
     });
 
-    if (res.ok) await logEmail({ kind: 'order-confirmation', projectId: payload.projectId, recipient: toEmail, ok: true, httpStatus: res.status });
+    if (res.ok) await logEmail({ kind: 'order-confirmation', projectId: payload.projectId, recipient: toEmail, ok: true, httpStatus: res.status, messageId: res.headers.get('x-message-id') });
     if (!res.ok) {
       const body = await res.text();
       console.error('SendGrid error', res.status, body);

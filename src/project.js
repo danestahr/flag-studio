@@ -5,6 +5,7 @@ import { loadProject, loadFlagConfig, loadHoleSignConfig, loadOrderIntake,
          updateProject, deleteProject, upsertCustomerInfo,
          submitDesignForReview, adminRequestDesignChanges, adminReopenDesignReview, adminCancelDesignCompletion, adminSendDesignProof, resolveFeedback, adminMarkDesignSentToPrint,
          sendProofReady, loadLatestEmailFailure, loadLatestChangeNote, loadLatestPrintAction, sendPrestigeOrder, loadLatestPrestigeOrder, currentFlagDesignHash, loadLatestPrestigeDownload, loadLatestPrestigeDownloadError,
+         resendOrderStarted,
          pipedriveSearchDeals, pipedriveGetDeal, pipedriveLinkDeal, loadLatestPipedriveSync, pipedriveMoveDeal } from './supabase.js';
 import { FLAGS, LISTED_FLAGS } from './data.js';
 import { loadAllFlags } from './svgLoader.js';
@@ -179,6 +180,71 @@ async function init() {
   }
 }
 
+// ── Unfinished order ───────────────────────────────────────────
+// An intake row with no submitted_at is an order the customer started but never
+// placed. Shown under the Flags card's status (the order form is for flags):
+// copy the resume link, plus a staff-only resend of the "started" email.
+function resumeOrderUrl() {
+  return `${window.location.origin}/order?resume=${pid}`;
+}
+
+function resumeOrderHtml(productType) {
+  if (productType !== 'flags' || !_intake || _intake.submitted_at) return '';
+  return `
+    <div class="tool-card-stats">Order started, but not completed.</div>
+    <div style="display:flex;flex-wrap:wrap;gap:.5rem">
+      <button class="btn-secondary" onclick="window.copyResumeLink()">Copy link</button>
+      ${isAdmin ? '<button id="resendStartedBtn" class="btn-secondary" onclick="window.resendStartedEmail()">Resend email</button>' : ''}
+    </div>`;
+}
+
+window.copyResumeLink = function () {
+  navigator.clipboard.writeText(resumeOrderUrl())
+    .then(() => toast.success('Resume link copied'))
+    .catch(() => toast.error('Could not copy the link'));
+};
+
+// Reuses the Send proof modal: recipient prefilled and editable, no note. An
+// edited address applies to this send only; Customer Details is left as is.
+window.resendStartedEmail = function () {
+  _modalResend = true;
+  setProofModalCopy('Resend "order started" email', 'Resend email');
+  document.getElementById('proofEmailRecipient').textContent = 'The link to finish the order will be emailed to:';
+  const input = document.getElementById('proofEmailInput');
+  input.value = contactInfo().email;
+  input.style.display = '';
+  document.getElementById('proofNoteGroup').style.display = 'none';
+  document.getElementById('proofEmailStatus').textContent = '';
+  document.getElementById('proofEmailModal').style.display = 'flex';
+  input.focus();
+};
+
+async function confirmResendStarted() {
+  const input = document.getElementById('proofEmailInput');
+  const status = document.getElementById('proofEmailStatus');
+  const btn = document.getElementById('proofEmailSaveBtn');
+  if (btn.disabled) return; // Enter pressed again mid-send
+  const email = input.value.trim();
+  if (!email || !input.checkValidity()) {
+    status.textContent = 'Please enter a valid email address.';
+    return;
+  }
+  btn.disabled = true;
+  status.textContent = '';
+  try {
+    // `skipped` means nothing went out (a send-order-started deploy without resend support).
+    const res = await resendOrderStarted(pid, email);
+    if (res.skipped) throw new Error(`Not sent: ${res.skipped}`);
+    window.closeProofEmailModal();
+    toast.success('Email sent', { message: `Sent to ${email}.` });
+  } catch (err) {
+    console.error('Failed to resend order started email', err);
+    status.textContent = 'Could not send the email — please try again.';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ── Tool cards ("Choose a tool") ───────────────────────────────
 // One card per design type, combining the tool launcher with that design's
 // review/approval status and actions (admin) or submit/status (customer) -
@@ -236,6 +302,7 @@ function renderToolCardStatus(t) {
           <div class="status-block-label">Status</div>
           <div class="status-block-value">${_intake ? 'Ready for design' : 'Not started'}</div>
         </div>
+        ${resumeOrderHtml(t.productType)}
         <div class="tool-card-footer">
           <a class="btn primary block" href="${esc(t.editorHref)}">Start designing</a>
         </div>
@@ -275,6 +342,7 @@ function renderToolCardStatus(t) {
         <div id="statusValue-${t.productType}" class="status-block-value"></div>
       </div>
       ${isAdmin ? `<div id="reopenRow-${t.productType}"></div>` : ''}
+      ${resumeOrderHtml(t.productType)}
       <div class="tool-steps-nav">${stepLinks}</div>
     </div>
     ${isAdmin ? `
@@ -998,6 +1066,12 @@ function contactInfo() {
 }
 
 let _proofEmailProductType = null;
+let _modalResend = false; // modal is resending the "order started" email, not a proof
+
+function setProofModalCopy(title, button) {
+  document.getElementById('proofEmailTitle').textContent = title;
+  document.getElementById('proofEmailSaveBtn').textContent = button;
+}
 
 window.closeProofEmailModal = function () {
   document.getElementById('proofEmailModal').style.display = 'none';
@@ -1005,22 +1079,27 @@ window.closeProofEmailModal = function () {
 };
 
 window.confirmProofEmail = async function () {
+  if (_modalResend) return confirmResendStarted();
   const input = document.getElementById('proofEmailInput');
   const status = document.getElementById('proofEmailStatus');
   const btn = document.getElementById('proofEmailSaveBtn');
+  const productType = _proofEmailProductType;
+  const note = document.getElementById('proofNoteInput').value.trim();
+  const needsEmail = !contactInfo().email;
   const email = input.value.trim();
-  if (!input.checkValidity() || !email) {
+  if (needsEmail && (!email || !input.checkValidity())) {
     status.textContent = 'Please enter a valid email address.';
     return;
   }
   btn.disabled = true;
   try {
-    const info = { ..._project?.customer_info, contact_email: email };
-    await upsertCustomerInfo(pid, info);
-    _project = { ..._project, customer_info: info };
-    const productType = _proofEmailProductType;
+    if (needsEmail) {
+      const info = { ..._project?.customer_info, contact_email: email };
+      await upsertCustomerInfo(pid, info);
+      _project = { ..._project, customer_info: info };
+    }
     window.closeProofEmailModal();
-    await window.sendProofToClient(productType);
+    await sendProof(productType, note);
   } catch (err) {
     console.error('Failed to save contact email', err);
     status.textContent = 'Could not save — please try again.';
@@ -1029,16 +1108,25 @@ window.confirmProofEmail = async function () {
   }
 };
 
-window.sendProofToClient = async function (productType) {
-  if (!contactInfo().email) {
-    _proofEmailProductType = productType;
-    const input = document.getElementById('proofEmailInput');
-    input.value = '';
-    document.getElementById('proofEmailStatus').textContent = '';
-    document.getElementById('proofEmailModal').style.display = 'flex';
-    input.focus();
-    return;
-  }
+window.sendProofToClient = function (productType) {
+  _proofEmailProductType = productType;
+  _modalResend = false;
+  setProofModalCopy('Send proof', 'Send proof');
+  document.getElementById('proofNoteGroup').style.display = '';
+  const { email } = contactInfo();
+  const input = document.getElementById('proofEmailInput');
+  input.value = '';
+  input.style.display = email ? 'none' : '';
+  document.getElementById('proofEmailRecipient').textContent = email
+    ? `The review link will be emailed to ${email}.`
+    : "There's no contact email on file for this project. Add one so the proof link can be emailed to the client.";
+  document.getElementById('proofNoteInput').value = '';
+  document.getElementById('proofEmailStatus').textContent = '';
+  document.getElementById('proofEmailModal').style.display = 'flex';
+  (email ? document.getElementById('proofNoteInput') : input).focus();
+};
+
+async function sendProof(productType, note) {
   // Any send that isn't the client's very first proof - a resend after
   // needs_changes, or a reshare of an updated design while still proof_sent -
   // gets the "revised proof" copy instead of the original "ready for review".
@@ -1050,7 +1138,7 @@ window.sendProofToClient = async function (productType) {
     // separate submitted/"Request changes" stop: submit, then send the proof.
     // admin_send_design_proof only accepts submitted/needs_changes/proof_sent.
     if (status === 'draft') await submitDesignForReview(pid, productType);
-    const token = await adminSendDesignProof(pid, productType);
+    const token = await adminSendDesignProof(pid, productType, note);
     // Sending the proof reopens the design for the client: mark the edit
     // requests they sent as addressed so review.html stops showing the
     // "designer is reviewing your notes" holding screen.
@@ -1093,7 +1181,7 @@ window.sendProofToClient = async function (productType) {
     setStatusValue(productType, status);
     setReviewPanelStatus(productType, 'Could not send the proof — please try again.');
   }
-};
+}
 
 // SendGrid error bodies are JSON like {"errors":[{"message":"..."}]}.
 function extractSendGridMessage(raw) {
@@ -1178,7 +1266,7 @@ window.confirmMarkSentToPrint = async function (productType) {
       const designHash = await currentFlagDesignHash(pid);
       const { zipBlob, summaryPdf } = await buildFlagsPrintZip(msg => setStatusValue(productType, status, msg));
       setStatusValue(productType, status, 'Sending to Prestige…');
-      await sendPrestigeOrder(pid, _project?.name || 'Flag Order', zipBlob, { designHash, summaryPdf });
+      await sendPrestigeOrder(pid, _project?.name || 'Flag Order', zipBlob, { designHash, summaryPdf, note: ok.note });
       prestigeSent = true;
     } else {
       setStatusValue(productType, status, 'Sending to print…');

@@ -11,6 +11,10 @@ import { esc, wrapEmailHtml, ctaButton, linkFallback, PLAIN_TEXT_FOOTER } from '
 // The browser sends only { projectId }. Recipient, name and event come from the
 // order_intakes row and the link is built from APP_URL, so an anonymous caller
 // can't use this to email an arbitrary address or put an arbitrary link in it.
+//
+// { resend: true } (the project overview's "Resend email" button) skips the
+// once-per-project limit and requires a staff/admin JWT, re-checked here. Only
+// that path may name a recipient ({ email }); without one it uses the one on file.
 
 const SENDGRID_API_KEY = Deno.env.get('SENDGRID_API_KEY_2') ?? Deno.env.get('SENDGRID_API_KEY')!;
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
@@ -28,6 +32,18 @@ const CORS = {
 const JSON_HEADERS = { ...CORS, 'Content-Type': 'application/json' };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function getCallerRole(authHeader: string | null): Promise<string | null> {
+  if (!authHeader) return null;
+  const userRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: authHeader },
+  });
+  if (!userRes.ok) return null;
+  const user = await userRes.json();
+  if (!user?.id) return null;
+  const [profile] = await rest<{ role: string }>(`profiles?id=eq.${encodeURIComponent(user.id)}&select=role&limit=1`);
+  return profile?.role ?? null;
+}
 
 async function rest<T>(path: string): Promise<T[]> {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
@@ -80,10 +96,10 @@ serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
 
   try {
-    const { projectId, testTo, step } = await req.json();
+    const { projectId, testTo, step, resend, email } = await req.json();
     // Optional: land on Step 2 (confirm shipping + delivery date) - used for projects we create for
     // the customer from Pipedrive. Only 2 is honored; it just changes the link, never the recipient.
-    const confirmStep = step === 2;
+    let confirmStep = step === 2;
     if (typeof projectId !== 'string' || !UUID_RE.test(projectId)) {
       return new Response(JSON.stringify({ error: 'Invalid project' }), { status: 400, headers: JSON_HEADERS });
     }
@@ -96,10 +112,28 @@ serve(async (req) => {
       return new Response(JSON.stringify({ error: 'Invalid project' }), { status: 403, headers: JSON_HEADERS });
     }
 
-    // Send at most once per project, so a replayed call can't spam the customer.
-    const already = await rest<{ id: string }>(`email_log?project_id=eq.${projectId}&kind=eq.${KIND}&status=eq.sent&select=id&limit=1`);
-    if (already.length) {
-      return new Response(JSON.stringify({ ok: true, skipped: 'already-sent' }), { status: 200, headers: JSON_HEADERS });
+    let recipient = intake.contact_email;
+    if (resend === true) {
+      const role = await getCallerRole(req.headers.get('Authorization'));
+      if (role !== 'staff' && role !== 'admin') {
+        return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403, headers: JSON_HEADERS });
+      }
+      if (email !== undefined && (typeof email !== 'string' || !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(email))) {
+        return new Response(JSON.stringify({ error: 'Invalid email' }), { status: 400, headers: JSON_HEADERS });
+      }
+      // Staff corrections in Customer Details win, as they do for proof emails. Projects
+      // linked to a Pipedrive deal reopen at Step 2, like their original email.
+      const [project] = await rest<{ customer_info: { contact_email?: string } | null; pipedrive_flags_deal_id: number | null }>(
+        `projects?id=eq.${projectId}&select=customer_info,pipedrive_flags_deal_id&limit=1`,
+      );
+      recipient = email || project?.customer_info?.contact_email || recipient;
+      confirmStep = !!project?.pipedrive_flags_deal_id;
+    } else {
+      // Send at most once per project, so a replayed call can't spam the customer.
+      const already = await rest<{ id: string }>(`email_log?project_id=eq.${projectId}&kind=eq.${KIND}&status=eq.sent&select=id&limit=1`);
+      if (already.length) {
+        return new Response(JSON.stringify({ ok: true, skipped: 'already-sent' }), { status: 200, headers: JSON_HEADERS });
+      }
     }
 
     const resumeUrl = `${APP_URL.replace(/\/$/, '')}/order?resume=${projectId}${confirmStep ? '&step=2' : ''}`;
@@ -109,11 +143,11 @@ serve(async (req) => {
       method: 'POST',
       headers: { Authorization: `Bearer ${SENDGRID_API_KEY}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        personalizations: [{ to: [{ email: testRedirect(testTo, intake.contact_email).to, name: intake.contact_name }] }],
+        personalizations: [{ to: [{ email: testRedirect(testTo, recipient).to, name: intake.contact_name }] }],
         from: { email: FROM_EMAIL, name: FROM_NAME },
         reply_to: { email: FROM_EMAIL, name: FROM_NAME },
         tracking_settings: { click_tracking: { enable: false } },
-        subject: `${testRedirect(testTo, intake.contact_email).prefix}Your order has been started — ${intake.event_name}`,
+        subject: `${testRedirect(testTo, recipient).prefix}Your order has been started — ${intake.event_name}`,
         content: [
           { type: 'text/plain', value: buildText(payload) },
           { type: 'text/html', value: buildHtml(payload) },
@@ -124,11 +158,11 @@ serve(async (req) => {
     if (!res.ok) {
       const body = await res.text();
       console.error('SendGrid error', res.status, body);
-      await logEmail({ kind: KIND, projectId, recipient: intake.contact_email, ok: false, httpStatus: res.status, error: body });
+      await logEmail({ kind: KIND, projectId, recipient: recipient, ok: false, httpStatus: res.status, error: body });
       return new Response(JSON.stringify({ error: 'SendGrid failed', status: res.status }), { status: 500, headers: JSON_HEADERS });
     }
 
-    await logEmail({ kind: KIND, projectId, recipient: intake.contact_email, ok: true, httpStatus: res.status });
+    await logEmail({ kind: KIND, projectId, recipient: recipient, ok: true, httpStatus: res.status, messageId: res.headers.get('x-message-id') });
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: JSON_HEADERS });
   } catch (err) {
     console.error(err);

@@ -1,3 +1,4 @@
+import { approvalTime } from '../_shared/approval-time.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { logEmail } from '../_shared/email-log.ts';
 import { esc, wrapEmailHtml, ctaButton, linkFallback, PLAIN_TEXT_FOOTER } from '../_shared/email-layout.ts';
@@ -25,6 +26,18 @@ interface Candidate {
   order_complete: boolean;
   has_logos: boolean;
   proof_sent: boolean;
+  flags_proof_sent: boolean;
+  hole_signs_proof_sent: boolean;
+}
+
+// Names the design(s) awaiting approval, so a customer who already approved
+// flags isn't left thinking that approval was lost when hole signs are waiting.
+function proofMessage(c: Candidate): string {
+  const names = [c.flags_proof_sent && 'flag', c.hole_signs_proof_sent && 'hole sign'].filter(Boolean);
+  const subject = names.length > 1
+    ? `Your ${names.join(' and ')} design proofs are ready and waiting`
+    : `Your ${names[0] ? `${names[0]} ` : ''}design proof is ready and waiting`;
+  return `${subject} for your approval. Please review and approve or request changes.`;
 }
 
 // One primary call to action per email, always a link the customer can open
@@ -45,7 +58,7 @@ function callToAction(c: Candidate): { url: string; label: string; message: stri
     return {
       url: `${base}/review?token=${c.share_token}`,
       label: 'Review & Approve Your Proof',
-      message: 'Your design proof is ready and waiting for your approval. Please review it and approve or request changes.',
+      message: proofMessage(c),
     };
   }
   if (!c.has_logos) {
@@ -81,6 +94,10 @@ function formatDate(iso: string): string {
   });
 }
 
+function formatDue(iso: string): string {
+  return `${formatDate(iso)} at ${approvalTime(iso)}`;
+}
+
 function whenPhrase(days: number): string {
   if (days === 0) return 'today';
   return days === 1 ? '1 day away' : `${days} days away`;
@@ -90,10 +107,10 @@ function buildHtml(c: Candidate, cta: { url: string; label: string; message: str
   const body = `<p style="margin:0 0 20px;color:#333;font-size:16px;">Hi ${esc(c.contact_name)},</p>
       <p style="margin:0 0 20px;color:#555;font-size:15px;line-height:1.6;">
         This is a reminder that final artwork approval for <strong>${esc(c.event_name)}</strong> is due by
-        <strong>${esc(formatDate(c.approval_deadline))}</strong> &mdash; ${esc(whenPhrase(c.days_left))}.
+        <strong>${esc(formatDue(c.approval_deadline))}</strong> &mdash; ${esc(whenPhrase(c.days_left))}.
       </p>
       <p style="margin:0 0 24px;color:#555;font-size:15px;line-height:1.6;">
-        ${esc(cta.message)} Approving by this date helps you avoid rush fees.
+        ${esc(cta.message)} Approving by this date and time helps you avoid rush fees.
       </p>
       ${ctaButton(esc(cta.url), cta.label)}
       ${linkFallback(esc(cta.url))}
@@ -105,9 +122,9 @@ function buildText(c: Candidate, cta: { url: string; label: string; message: str
   return [
     `Hi ${c.contact_name},`,
     '',
-    `This is a reminder that final artwork approval for ${c.event_name} is due by ${formatDate(c.approval_deadline)} - ${whenPhrase(c.days_left)}.`,
+    `This is a reminder that final artwork approval for ${c.event_name} is due by ${formatDue(c.approval_deadline)} - ${whenPhrase(c.days_left)}.`,
     '',
-    `${cta.message} Approving by this date helps you avoid rush fees.`,
+    `${cta.message} Approving by this date and time helps you avoid rush fees.`,
     '',
     `${cta.label}: ${cta.url}`,
     '',
@@ -126,7 +143,7 @@ async function sendReminder(c: Candidate): Promise<boolean> {
       from: { email: FROM_EMAIL, name: FROM_NAME },
       reply_to: { email: FROM_EMAIL, name: FROM_NAME },
       tracking_settings: { click_tracking: { enable: false } },
-      subject: `Artwork approval due ${formatDate(c.approval_deadline)} — ${c.event_name}`,
+      subject: `Artwork approval due ${formatDue(c.approval_deadline)} — ${c.event_name}`,
       content: [
         { type: 'text/plain', value: buildText(c, cta) },
         { type: 'text/html', value: buildHtml(c, cta) },
@@ -141,6 +158,7 @@ async function sendReminder(c: Candidate): Promise<boolean> {
     ok: res.ok,
     httpStatus: res.status,
     error: err,
+    messageId: res.headers.get('x-message-id'),
   });
   if (!res.ok) throw new Error(`SendGrid failed: ${res.status} ${err}`);
   return true;

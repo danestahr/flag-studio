@@ -48,6 +48,10 @@
       </div>
       <p class="share-modal-label" style="margin-top:1.25rem">Notify customer by email</p>
       <input class="share-email-input" id="shareEmailInput" type="email" placeholder="customer@email.com">
+      <div id="shareNoteWrap" hidden>
+        <p class="share-modal-label" style="margin-top:1rem">Note to customer (optional)</p>
+        <textarea class="share-email-input" id="shareNoteInput" rows="4" maxlength="2000" placeholder="Shown in the email and on the review page" style="resize:vertical;font-family:inherit"></textarea>
+      </div>
       <div id="shareNotifyStatus" style="font-size:13px;color:var(--gray-400);min-height:16px;margin-top:6px"></div>
       <button class="btn sm primary" style="width:100%;justify-content:center;margin-top:8px" onclick="notifyCustomer()">Send notification</button>
     </div>

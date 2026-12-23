@@ -64,6 +64,10 @@ const O = {
   syncedColorApplied: false,   // guards against re-applying once the customer has picked a style
   step: 1,
   resumeNotice: '',
+  // True when this visit picked up a saved order (local draft or resume link) —
+  // shows the "Start new order" bar (see startNewOrder).
+  restored: false,
+  restartError: '',
   // Step 1
   eventName: '',courseName: '', eventDate: '',
   // Step 2
@@ -158,7 +162,12 @@ const DRAFT_FIELDS = [
   'syncedDominantColors', 'syncedColorApplied',
 ];
 
+// Set while the browser's saved order is being discarded, so nothing (the pagehide
+// handler in particular) writes it back on the way out.
+let discardingDraft = false;
+
 function saveDraft() {
+  if (discardingDraft) return;
   try {
     const data = {};
     DRAFT_FIELDS.forEach(k => { data[k] = O[k]; });
@@ -195,7 +204,8 @@ function clearDraft() {
 // IndexedDB stores Blobs natively and has a far larger quota, so a refresh
 // restores the actual uploaded files instead of just leaving the customer to
 // re-add them. The whole O.logoFiles array is stored under one fixed key so
-// it's always swapped in/out atomically.
+// it's always swapped in/out atomically, tagged with the project it belongs to
+// so one order's logos never show up on another.
 const LOGO_DB_NAME = 'flagstudio-order-drafts';
 const LOGO_STORE = 'logoFiles';
 const LOGO_DRAFT_KEY = 'draft';
@@ -223,22 +233,27 @@ async function saveLogoFilesToDb() {
     const db = await openLogoDb();
     const records = O.logoFiles.map(lf => ({ name: lf.file.name, type: lf.file.type, blob: lf.file }));
     const tx = db.transaction(LOGO_STORE, 'readwrite');
-    tx.objectStore(LOGO_STORE).put(records, LOGO_DRAFT_KEY);
+    tx.objectStore(LOGO_STORE).put({ projectId: O.projectId, files: records }, LOGO_DRAFT_KEY);
     await txDone(tx);
     db.close();
   } catch (err) { console.warn('Could not save logo files draft', err); }
 }
 
-async function loadLogoFilesFromDb() {
+// switchedProject: a resume link just replaced this browser's draft with a different order.
+async function loadLogoFilesFromDb(switchedProject) {
   try {
     const db = await openLogoDb();
     const tx = db.transaction(LOGO_STORE, 'readonly');
     const getReq = tx.objectStore(LOGO_STORE).get(LOGO_DRAFT_KEY);
-    const records = await new Promise((resolve, reject) => {
+    const stored = await new Promise((resolve, reject) => {
       getReq.onsuccess = () => resolve(getReq.result);
       getReq.onerror = () => reject(getReq.error);
     });
     db.close();
+    // Drafts saved before logos were tagged are a bare array, with no owner recorded.
+    const owner = Array.isArray(stored) ? null : stored?.projectId;
+    if (owner ? owner !== O.projectId : switchedProject) return;
+    const records = Array.isArray(stored) ? stored : stored?.files;
     if (!records || !records.length) return;
     records.forEach(r => {
       const file = new File([r.blob], r.name, { type: r.type });
@@ -376,6 +391,16 @@ function renderProgressDots() {
   }).join('');
 }
 
+// Sits under the stepper: which saved order this is, and any failure to leave it.
+function renderRestoredNote() {
+  const name = O.eventName.trim();
+  const note = O.restored && name
+    ? `<div class="order-project">${esc(name)}</div>`
+    : '';
+  const error = O.restartError ? `<div class="submit-error-banner">${esc(O.restartError)}</div>` : '';
+  return note + error;
+}
+
 function render() {
   renderInner();
   // Shown above whichever screen is up when a ?resume= link didn't resolve
@@ -384,6 +409,9 @@ function render() {
   if (app && O.resumeNotice && !O.submitted) {
     app.insertAdjacentHTML('afterbegin', `<div class="order-wrap"><div class="submit-error-banner">${esc(O.resumeNotice)}</div></div>`);
   }
+  if (app && !O.submitted) app.querySelector('.order-progress')?.insertAdjacentHTML('afterend', renderRestoredNote());
+  const newBtn = document.getElementById('newProjectBtn');
+  if (newBtn) newBtn.disabled = O.submitting;
 }
 
 function renderInner() {
@@ -1489,6 +1517,7 @@ async function persistIntake({ finalize = false } = {}) {
     if (!O.projectId) {
       O.projectId = await createProject(O.eventName);
       O.startedNotified = false;
+      if (O.logoFiles.length) saveLogoFilesToDb(); // re-tag with the new project
     }
     try {
       await saveOrderIntake(O.projectId, buildIntakePayload(), finalize);
@@ -1505,9 +1534,11 @@ async function persistIntake({ finalize = false } = {}) {
 // device) loses them. Only ever scheduled from a real user edit — never from page load — so merely
 // opening a resume link can't overwrite saved data with a stale local draft. Best-effort, serialized.
 let serverSaveTimer = null, serverSaving = false, serverSavePending = false;
+let serverDirty = false; // an edit has been made that isn't confirmed saved yet
 // delay: discrete picks (clicks) save almost at once; typing waits briefly for a pause between keystrokes.
 function scheduleServerSave(delay = 500) {
-  if (!O.projectId || O.submitted || O.submitting || O.betaStep || O.syncStep) return;
+  if (discardingDraft || !O.projectId || O.submitted || O.submitting || O.betaStep || O.syncStep) return;
+  serverDirty = true;
   clearTimeout(serverSaveTimer);
   serverSaveTimer = setTimeout(runServerSave, delay);
 }
@@ -1518,7 +1549,10 @@ async function runServerSave() {
   // The row needs valid contact/shipping/date fields (an empty date is rejected), so skip a partial edit of those.
   if (Object.keys(validate(1)).length || Object.keys(validate(2)).length) return;
   serverSaving = true;
-  try { await persistIntake(); }
+  try {
+    await persistIntake();
+    if (!serverSaveTimer && !serverSavePending) serverDirty = false;
+  }
   catch (err) { console.warn('Autosave to server failed', err); }
   finally {
     serverSaving = false;
@@ -1553,6 +1587,47 @@ async function saveStartedOrder() {
     console.warn('Could not save started order', err);
   }
 }
+
+// "Start New Order" in the header. Forgets this browser's saved order and opens a blank form. The order already on
+// the server is left as it is; the new one gets its own project after Step 2.
+window.startNewOrder = async function () {
+  if (discardingDraft || O.submitting) return;
+  // A blank or already submitted form has nothing to lose, so don't ask.
+  const inProgress = !O.submitted && !!(O.projectId || O.eventName.trim() || O.logoFiles.length);
+  const lines = ['Start a new order?', ''];
+  lines.push(O.projectId && O.startedNotified
+    ? 'Your current order stays saved. You can return to it with the link in your order email.'
+    : 'Your current order has not been saved yet and will be discarded.');
+  if (O.logoFiles.length) lines.push('', 'Logos you added here are not uploaded yet and will need to be added again.');
+  if (inProgress && !window.confirm(lines.join('\n'))) return;
+
+  discardingDraft = true;
+  clearTimeout(serverSaveTimer);
+  serverSaveTimer = null;
+  serverSavePending = false;
+  // Push unsaved edits first. Only when there are some: re-sending an untouched
+  // draft could overwrite newer details saved from another device.
+  if (O.projectId && serverDirty && !Object.keys(validate(1)).length && !Object.keys(validate(2)).length) {
+    try {
+      // Not persistIntake: that would re-create a project staff had deleted.
+      await saveOrderIntake(O.projectId, buildIntakePayload(), false);
+    } catch (err) {
+      // P0002 = project deleted, 42501 = already submitted / locked: nothing left to save.
+      if (err?.code !== 'P0002' && err?.code !== '42501') {
+        console.warn('Could not save order before starting a new one', err);
+        discardingDraft = false;
+        O.restartError = 'We couldn’t save your latest changes, so your current order is still open. Check your connection and try again.';
+        render();
+        window.scrollTo(0, 0);
+        return;
+      }
+    }
+  }
+  clearDraft();
+  await clearLogoFilesDb();
+  // Drops any ?resume= so the old order isn't loaded straight back.
+  window.location.replace(window.location.pathname);
+};
 
 window.orderNext = async function () {
   const errors = validate(O.step);
@@ -1955,6 +2030,11 @@ async function resumeOrder(projectId) {
   }
   O.projectId = projectId;
   O.startedNotified = true;   // already got both "started" emails
+  // Not stored on the intake row, so don't carry another order's values over.
+  O.shipMode = 'other';
+  O.courseAddress = null;
+  O.syncedEventDate = '';
+  O.syncedDominantColors = [];
   O.eventName = row.event_name || '';
   O.courseName = row.course_name || '';
   O.eventDate = row.event_date || '';
@@ -2021,9 +2101,11 @@ async function init() {
   });
   // The reset button wipes the whole draft — only for developers (?dev=1), never customers.
   if (new URLSearchParams(window.location.search).has('dev')) document.getElementById('devResetBtn')?.removeAttribute('hidden');
-  await loadLogoFilesFromDb();
+  const draftProjectId = O.projectId;
   const resumeId = new URLSearchParams(window.location.search).get('resume');
   if (resumeId && /^[0-9a-f-]{36}$/i.test(resumeId)) await resumeOrder(resumeId);
+  await loadLogoFilesFromDb(O.projectId !== draftProjectId);
+  O.restored = !!(O.projectId || O.eventName.trim());
   render();
   prefillContactFromSession();
 
@@ -2037,6 +2119,7 @@ window.addEventListener('DOMContentLoaded', init);
 
 // TEMP: dev-only reset button in order.html; remove both together before shipping.
 window.debugResetOrderForm = async function () {
+  discardingDraft = true;
   clearDraft();
   await clearLogoFilesDb();
   window.location.reload();

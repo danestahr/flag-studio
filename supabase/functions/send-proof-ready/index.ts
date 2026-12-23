@@ -1,7 +1,7 @@
 import { logEmail } from '../_shared/email-log.ts';
 import { testRedirect } from '../_shared/test-to.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
-import { esc, wrapEmailHtml, ctaButton, linkFallback, PLAIN_TEXT_FOOTER } from '../_shared/email-layout.ts';
+import { esc, wrapEmailHtml, ctaButton, linkFallback, noteBlock, PLAIN_TEXT_FOOTER } from '../_shared/email-layout.ts';
 
 // SENDGRID_API_KEY_2 is the current key; SENDGRID_API_KEY is kept as a fallback
 // during rotation and can be removed once SENDGRID_API_KEY_2 is confirmed live everywhere.
@@ -30,7 +30,7 @@ function designNoun(productType?: string): string {
   return productType === 'hole-signs' ? 'hole sign design' : 'flag design';
 }
 
-function buildHtml(p: ProofPayload & { safeUrl: string }): string {
+function buildHtml(p: ProofPayload & { safeUrl: string; note: string }): string {
   const noun = designNoun(p.productType);
   const intro = p.isRevision
     ? `We've updated your ${noun} proof for <strong>${esc(p.eventName)}</strong> based on your feedback. Click the button below to review the changes.`
@@ -39,6 +39,7 @@ function buildHtml(p: ProofPayload & { safeUrl: string }): string {
       <p style="margin:0 0 24px;color:#555;font-size:15px;line-height:1.6;">
         ${intro}
       </p>
+      ${p.note ? noteBlock('A note from your designer', p.note) : ''}
       ${ctaButton(esc(p.safeUrl), 'View Design Proof')}
       ${linkFallback(esc(p.safeUrl))}
       <p style="margin:28px 0 0;color:#888;font-size:13px;line-height:1.6;">
@@ -47,7 +48,7 @@ function buildHtml(p: ProofPayload & { safeUrl: string }): string {
   return wrapEmailHtml({ title: p.isRevision ? 'Your Revised Design Proof Is Ready' : 'Your Design Proof Is Ready', bodyHtml: body });
 }
 
-function buildText(p: ProofPayload & { safeUrl: string }): string {
+function buildText(p: ProofPayload & { safeUrl: string; note: string }): string {
   const noun = designNoun(p.productType);
   const intro = p.isRevision
     ? `We've updated your ${noun} proof for ${p.eventName} based on your feedback.`
@@ -57,6 +58,7 @@ function buildText(p: ProofPayload & { safeUrl: string }): string {
     '',
     intro,
     '',
+    ...(p.note ? ['A note from your designer:', p.note, ''] : []),
     `View it here: ${p.safeUrl}`,
     '',
     `Once you've reviewed the design, you can approve it or request changes directly on the page. If you have any questions, just reply to this email.`,
@@ -75,6 +77,18 @@ async function projectIdForToken(token: string): Promise<string | null> {
   if (!res.ok) return null;
   const rows = await res.json();
   return Array.isArray(rows) && rows.length > 0 ? rows[0].id : null;
+}
+
+// The staff note is read from the design row, never from the request: this
+// endpoint is anon-callable, and review.html shows the same stored value.
+async function proofNote(projectId: string, productType?: string): Promise<string> {
+  const table = productType === 'hole-signs' ? 'hole_sign_config' : 'flag_config';
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?project_id=eq.${projectId}&select=proof_note&limit=1`, {
+    headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` },
+  });
+  if (!res.ok) return '';
+  const rows = await res.json();
+  return rows?.[0]?.proof_note ?? '';
 }
 
 serve(async (req) => {
@@ -110,6 +124,8 @@ serve(async (req) => {
       return new Response(JSON.stringify({ error: 'Invalid email' }), { status: 400, headers: { ...CORS, 'Content-Type': 'application/json' } });
     }
 
+    const note = await proofNote(projectId, payload.productType);
+
     const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
       method: 'POST',
       headers: {
@@ -125,13 +141,13 @@ serve(async (req) => {
           ? `Your revised ${designNoun(payload.productType)} proof is ready — ${payload.eventName}`
           : `Your ${designNoun(payload.productType)} proof is ready — ${payload.eventName}`),
         content: [
-          { type: 'text/plain', value: buildText({ ...payload, safeUrl }) },
-          { type: 'text/html', value: buildHtml({ ...payload, safeUrl }) },
+          { type: 'text/plain', value: buildText({ ...payload, safeUrl, note }) },
+          { type: 'text/html', value: buildHtml({ ...payload, safeUrl, note }) },
         ],
       }),
     });
 
-    if (res.ok) await logEmail({ kind: 'proof-ready', projectId: projectId, recipient: toEmail, ok: true, httpStatus: res.status });
+    if (res.ok) await logEmail({ kind: 'proof-ready', projectId: projectId, recipient: toEmail, ok: true, httpStatus: res.status, messageId: res.headers.get('x-message-id') });
     if (!res.ok) {
       const body = await res.text();
       console.error('SendGrid error', res.status, body);

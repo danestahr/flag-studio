@@ -553,8 +553,10 @@ export async function adminCancelDesignCompletion(projectId, productType, note =
 // Returns the project's share_token (minted server-side if it didn't
 // already have one) so the caller can build the review URL without a
 // second round trip.
-export async function adminSendDesignProof(projectId, productType) {
-  const { data, error } = await supabase.rpc('admin_send_design_proof', { target_project_id: projectId, target_product_type: productType });
+// `note` is shown in the proof email and on review.html: a string replaces the
+// design's note ('' clears it), omitting it keeps the current one.
+export async function adminSendDesignProof(projectId, productType, note) {
+  const { data, error } = await supabase.rpc('admin_send_design_proof', { target_project_id: projectId, target_product_type: productType, note });
   if (error) throw error;
   return data;
 }
@@ -740,6 +742,26 @@ async function callEdgeFunction(name, body) {
   return res.json();
 }
 
+// Newest emails for the staff email log page (staff/admin only via RLS), with
+// each project's name attached (blank if it has none or was deleted).
+export async function loadEmailLog(limit = 500) {
+  const { data, error } = await supabase
+    .from('email_log')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  const ids = [...new Set(data.map(r => r.project_id).filter(Boolean))];
+  const names = new Map();
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data: projects, error: projectsError } = await supabase
+      .from('projects').select('id, name').in('id', ids.slice(i, i + 100));
+    if (projectsError) throw projectsError;
+    projects.forEach(p => names.set(p.id, p.name));
+  }
+  return { rows: data.map(r => ({ ...r, projectName: names.get(r.project_id) || '' })), limit };
+}
+
 // Latest failed send for a project (staff/admin only via RLS; null for anyone
 // else). Rows are written by the send-* edge functions.
 export async function loadLatestEmailFailure(projectId, kind) {
@@ -775,6 +797,24 @@ export async function saveOrderIntake(projectId, data, finalize = false) {
 // looks up the recipient itself.
 export async function sendOrderStarted(projectId) {
   return callEdgeFunction('send-order-started', { projectId });
+}
+
+// Staff "Resend email" on the project overview. Sends the caller's own JWT: the
+// edge function only allows a resend for staff/admin.
+export async function resendOrderStarted(projectId, email) {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error('Not signed in');
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/send-order-started`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${session.access_token}`,
+    },
+    body: JSON.stringify({ projectId, resend: true, email, ...TEST_TO }),
+  });
+  if (!res.ok) throw new Error(`Order started email failed (${res.status}): ${await res.text()}`);
+  return res.json();
 }
 
 // Intake row for the order form's ?resume=<project id> link, or null if the
@@ -867,7 +907,7 @@ export async function currentFlagDesignHash(projectId) {
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function sendPrestigeOrder(projectId, projectName, zipBlob, { prepareOnly = false, designHash = null, summaryPdf = null } = {}) {
+export async function sendPrestigeOrder(projectId, projectName, zipBlob, { prepareOnly = false, designHash = null, summaryPdf = null, note = '' } = {}) {
   const params = new URLSearchParams({ projectId, projectName, origin: window.location.origin, ...TEST_TO });
   if (prepareOnly) params.set('prepare', '1');
   if (designHash) params.set('designHash', designHash);
@@ -889,10 +929,12 @@ export async function sendPrestigeOrder(projectId, projectName, zipBlob, { prepa
   // attaches); otherwise the raw zip, as before.
   let body = zipSent ? new Blob([]) : zipBlob;
   const headers = { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` };
-  if (summaryPdf) {
+  if (summaryPdf || note) {
     body = new FormData();
     if (!zipSent) body.append('zip', zipBlob, 'order.zip');
-    body.append('summary', new Blob([summaryPdf], { type: 'application/pdf' }), 'Order Summary.pdf');
+    if (summaryPdf) body.append('summary', new Blob([summaryPdf], { type: 'application/pdf' }), 'Order Summary.pdf');
+    // Staff's note for the Prestige email (the function ignores it for anyone else).
+    if (note) body.append('note', note);
   } else {
     headers['Content-Type'] = 'application/octet-stream';
   }

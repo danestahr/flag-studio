@@ -50,7 +50,14 @@ export function formatDate(isoDate) {
   return months[month - 1] + ' ' + day + ', ' + year;
 }
 
-// Weekend/Monday events count from the preceding Friday, then `days` back.
+// Approvals are due at 10 AM Central on a Friday and at noon Central Monday-Thursday
+// (a deadline never falls on a weekend). Mirrors supabase/functions/_shared/approval-time.ts.
+export function approvalTime(iso) {
+  return new Date(`${iso}T00:00:00Z`).getUTCDay() === 5 ? '10:00 AM CST' : '12:00 PM CST';
+}
+
+// Weekend/Monday events count from the preceding Friday, then `days` back. A result that
+// lands on a weekend moves to the Friday before. `display` includes the time due.
 function daysBeforeWorkingFriday(eventDateIso, days) {
   if (!eventDateIso) return null;
   const [y, m, d] = eventDateIso.split('-').map(Number);
@@ -61,7 +68,8 @@ function daysBeforeWorkingFriday(eventDateIso, days) {
   else if (dow === 1) deadline.setDate(deadline.getDate() - 3);
   deadline.setDate(deadline.getDate() - days);
   const iso = `${deadline.getFullYear()}-${String(deadline.getMonth() + 1).padStart(2, '0')}-${String(deadline.getDate()).padStart(2, '0')}`;
-  return { iso, display: formatDate(iso) };
+  const due = previousFriday(iso);
+  return { iso: due, display: `${formatDate(due)} at ${approvalTime(due)}` };
 }
 
 // Saturday/Sunday -> the Friday before; a weekday comes back unchanged.
@@ -295,10 +303,11 @@ const unmeetableMessage = iso => `${formatDate(iso)} is within the standard prod
 function deadlineText(iso, display, now) {
   const pad = n => String(n).padStart(2, '0');
   const day = off => { const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + off); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
-  return iso === day(0) ? 'Today' : iso === day(1) ? 'Tomorrow' : display;
+  const at = ` at ${approvalTime(iso)}`;
+  return iso === day(0) ? `Today${at}` : iso === day(1) ? `Tomorrow${at}` : display;
 }
 
-const COUNTED_FROM_FRIDAY = 'counted from the preceding Friday if your delivery date is on a Saturday, Sunday or Monday';
+const COUNTED_FROM_FRIDAY = 'counted from the preceding Friday if your delivery date is on a Saturday, Sunday or Monday, and moved to the Friday before if it would fall on a weekend';
 
 // First date (today or later) whose standard approval deadline hasn't passed, i.e. the earliest
 // delivery date that avoids the rush fee.
@@ -363,7 +372,7 @@ export function renderDeliveryAssessment(deliveryDateIso, country, now = new Dat
     </div>`;
   }
   const when = deadlineText(dl.iso, dl.display, now);
-  const by = when === 'Today' || when === 'Tomorrow' ? when.toLowerCase() : when; // "approved by today" / "by November 22, 2026"
+  const by = when.replace(/^To/, 'to'); // "approved by today at …" / "by November 20, 2026 at …"
   return `<div class="deadline-callout${dl.rush ? ' rush' : ''}">
     <div class="deadline-callout-label">${dl.rush ? 'Rush Order — Artwork Approval Deadline' : 'Artwork Approval Deadline'}</div>
     <div class="deadline-callout-date">${esc(deadlineText(dl.iso, dl.display, now))}</div>
@@ -398,7 +407,7 @@ export function assessAcks({ eventDate, syncedEventDate, country } = {}, now = n
 // Wording of the review step's deadline acknowledgment (always shown).
 export function deliveryAckText(deliveryDateIso, country, now = new Date()) {
   const dl = deliveryDateIso ? calcEffectiveDeadline(deliveryDateIso, now, leadExtraFor(country)) : null;
-  return `I understand that final artwork must be approved by ${dl ? deadlineText(dl.iso, dl.display, now).replace(/^(Today|Tomorrow)$/, m => m.toLowerCase()) : 'the date above'} for my flags to arrive by my delivery date${deliveryDateIso ? ` on ${formatDate(deliveryDateIso)}` : ''}.`;
+  return `I understand that final artwork must be approved by ${dl ? deadlineText(dl.iso, dl.display, now).replace(/^To/, 'to') : 'the date above'} for my flags to arrive by my delivery date${deliveryDateIso ? ` on ${formatDate(deliveryDateIso)}` : ''}.`;
 }
 
 // Rush fee acknowledgment: shown (and required) only when the order is a rush.
