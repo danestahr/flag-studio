@@ -274,7 +274,7 @@ serve(async (req) => {
         reply_to: { email: FROM_EMAIL, name: FROM_NAME },
         tracking_settings: { click_tracking: { enable: false } },
         // Echoed back on Event Webhook events so sendgrid-events can alert on a bounce.
-        custom_args: { kind: 'prestige-order', project_id: projectId, order_id: String(orderId) },
+        custom_args: { kind: 'prestige-order', project_id: projectId, order_id: String(orderId), origin, sent_at: new Date().toISOString() },
         subject,
         ...(summaryBuffer ? {
           attachments: [{

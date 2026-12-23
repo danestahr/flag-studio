@@ -25,7 +25,7 @@ const PRESTIGE_KIND = 'prestige-order';
 const PROBLEM_EVENTS = new Set(['bounce', 'dropped', 'deferred', 'blocked']);
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
-const APP_URL = Deno.env.get('APP_URL')?.replace(/\/$/, '');
+const LOOKUP_TIMEOUT_MS = 4000;
 const STATUS_BY_EVENT: Record<string, string> = {
   delivered: 'delivered', deferred: 'deferred', bounce: 'bounced', dropped: 'dropped', blocked: 'blocked',
 };
@@ -55,25 +55,65 @@ const UUID = /^[0-9a-f-]{36}$/i;
 async function selectOne(query: string): Promise<any> {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${query}&limit=1`, {
     headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` },
+    signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`lookup failed ${res.status}: ${await res.text()}`);
   return (await res.json())[0];
 }
 
-// What the alert shows about the order. Every lookup is best-effort: a database or
-// Pipedrive hiccup must not stop a bounce alert from going out.
-async function orderContext(e: SgEvent): Promise<{ projectName: string; dealName: string; sentAt: string; projectUrl: string }> {
-  const out = { projectName: 'Unknown project', dealName: 'None linked', sentAt: 'Unknown', projectUrl: '' };
-  let sent: string | undefined;
+// pd() takes no abort signal, so give up on it by racing a timer.
+function withTimeout<T>(promise: Promise<T>): Promise<T> {
+  let timer: number | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('lookup timed out')), LOOKUP_TIMEOUT_MS);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+function centralTime(value: string | number): string {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-US', {
+    timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric',
+    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  });
+}
+
+// in_hand_date is a plain date, so format it in UTC to keep the same day.
+function plainDate(iso: string): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+// Only link to https (or localhost for test sends) origins.
+function projectLink(e: SgEvent): string {
+  if (!e.project_id || !UUID.test(e.project_id)) return '';
+  try {
+    const u = new URL(e.origin || Deno.env.get('APP_URL') || '');
+    const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) return '';
+    return `${u.origin}/project?project=${e.project_id}`;
+  } catch {
+    return '';
+  }
+}
+
+// What the alert shows about the order. Every lookup is best-effort and time-limited:
+// a slow or failing database or Pipedrive must not stop a bounce alert from going out.
+async function orderContext(e: SgEvent): Promise<{ projectName: string; lines: [string, string][] }> {
+  let projectName = '';
+  let dealName = 'Unknown';
+  let order: any;
   if (e.project_id && UUID.test(e.project_id)) {
-    if (APP_URL) out.projectUrl = `${APP_URL}/project?project=${e.project_id}`;
     try {
       const project = await selectOne(`projects?id=eq.${e.project_id}&select=name,pipedrive_flags_deal_id`);
-      if (project?.name) out.projectName = project.name;
+      projectName = clean(project?.name) ?? '';
+      if (project) dealName = 'None linked';
       const dealId = project?.pipedrive_flags_deal_id;
       if (dealId) {
-        out.dealName = `Deal #${dealId} (name unavailable)`;
-        out.dealName = clean((await pd(`deals/${dealId}`))?.data?.title) ?? out.dealName;
+        dealName = `Deal #${dealId} (name unavailable)`;
+        dealName = clean((await withTimeout(pd(`deals/${dealId}`)))?.data?.title) ?? dealName;
       }
     } catch (err) {
       console.error('project/deal lookup failed', err);
@@ -81,20 +121,26 @@ async function orderContext(e: SgEvent): Promise<{ projectName: string; dealName
   }
   if (e.order_id && UUID.test(e.order_id)) {
     try {
-      sent = (await selectOne(`prestige_orders?id=eq.${e.order_id}&select=sent_at`))?.sent_at;
+      order = await selectOne(`prestige_orders?id=eq.${e.order_id}&select=filename,flag_count,variation_count,in_hand_date`);
     } catch (err) {
-      console.error('sent_at lookup failed', err);
+      console.error('order lookup failed', err);
     }
   }
-  // The event's own timestamp is the fallback when the order row has no send time.
-  const when = sent ? new Date(sent) : e.timestamp ? new Date(e.timestamp * 1000) : null;
-  if (when) {
-    out.sentAt = when.toLocaleString('en-US', {
-      timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric',
-      hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-    });
-  }
-  return out;
+
+  const lines: [string, string][] = [
+    ['Project', projectName || 'Unknown project'],
+    ['Pipedrive deal', dealName],
+  ];
+  if (order?.filename) lines.push(['File', order.filename]);
+  if (order?.flag_count != null) lines.push(['Flags', `${order.flag_count} (${order.variation_count ?? 0} variations)`]);
+  if (order?.in_hand_date) lines.push(['In-hand date', plainDate(order.in_hand_date)]);
+  // Send time comes from the message itself: prestige_orders.sent_at is overwritten on every resend.
+  const sent = e.sent_at ? centralTime(e.sent_at) : '';
+  if (sent) lines.push(['Sent', sent]);
+  const eventAt = e.timestamp ? centralTime(e.timestamp * 1000) : '';
+  if (eventAt) lines.push(['Event time', eventAt]);
+  if (e.event !== 'delivered' && e.status) lines.push(['Status', e.status]);
+  return { projectName, lines };
 }
 
 interface SgEvent {
@@ -106,6 +152,8 @@ interface SgEvent {
   kind?: string;       // custom_args set in send-prestige-order
   project_id?: string;
   order_id?: string;
+  origin?: string;     // app origin at send time, for the project link
+  sent_at?: string;    // when this particular message was sent
 }
 
 serve(async (req) => {
@@ -132,10 +180,12 @@ serve(async (req) => {
       ok, error: ok ? undefined : `${e.status ?? ''} ${reason}`.trim(),
     });
 
-    const { projectName, dealName, sentAt, projectUrl } = await orderContext(e);
+    const { projectName, lines } = await orderContext(e);
+    const projectUrl = projectLink(e);
+    const suffix = projectName ? `: ${projectName}` : '';
     const subject = ok
-      ? 'Prestige order email delivered'
-      : `ACTION NEEDED: Prestige order email was NOT delivered (${e.event})`;
+      ? `Prestige order email delivered${suffix}`
+      : `ACTION NEEDED: Prestige order email was NOT delivered (${e.event})${suffix}`;
     const html = wrapEmailHtml({
       title: ok ? 'Prestige order delivered' : 'Prestige order not delivered',
       bodyHtml: `<p style="margin:0 0 16px;color:#333;font-size:15px;line-height:1.6;">
@@ -144,14 +194,12 @@ serve(async (req) => {
         : `The flag order email to <strong>${esc(String(e.email ?? ''))}</strong> was <strong>${esc(String(e.event))}</strong> and Prestige has not received it. Send it another way (or ask them to allowlist the sender) so the order isn't missed.`}
     </p>
     <p style="margin:0 0 16px;color:#333;font-size:14px;line-height:1.6;">
-      <strong>Project:</strong> ${esc(projectName)}<br>
-      <strong>Pipedrive deal:</strong> ${esc(dealName)}<br>
-      <strong>Sent:</strong> ${esc(sentAt)}
+      ${lines.map(([k, v]) => `<strong>${esc(k)}:</strong> ${esc(v)}`).join('<br>\n      ')}
     </p>
     ${reason ? `<p style="margin:0;padding:12px;background:#f6f6f6;border-radius:6px;color:#555;font-size:13px;line-height:1.5;word-break:break-word;">${esc(reason)}</p>` : ''}
     ${projectUrl ? `${ctaButton(esc(projectUrl), 'View Project', false)}${linkFallback(esc(projectUrl))}` : ''}`,
     });
-    const details = `Project: ${projectName}\nPipedrive deal: ${dealName}\nSent: ${sentAt}${projectUrl ? `\nView project: ${projectUrl}` : ''}`;
+    const details = `${lines.map(([k, v]) => `${k}: ${v}`).join('\n')}${projectUrl ? `\nView project: ${projectUrl}` : ''}`;
     const text = ok
       ? `The Prestige order email was delivered to ${e.email}.\n\n${details}`
       : `The Prestige order email to ${e.email} was ${e.event} and was NOT delivered.\n\n${details}\nReason: ${reason}\n\nSend the order another way or ask them to allowlist the sender.`;
