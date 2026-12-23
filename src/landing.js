@@ -6,7 +6,7 @@ import { initHeaderForSession, injectHeaderCta } from './auth.js';
 import { listProjects, createProject, deleteProject, getMyRole, loadPrestigeScheduleToken } from './supabase.js';
 import { esc } from './dom-utils.js';
 import { STATUS_LABEL, STATUS_GROUPS } from './status-labels.js';
-import { calcApprovalDeadline, calcEffectiveDeadline, leadExtraFor, formatDate } from './intake-shared.js';
+import { calcApprovalDeadline, calcEffectiveDeadline, leadExtraFor, formatDate, approvalTime } from './intake-shared.js';
 import { renderTemplateGallery } from './template-gallery.js';
 import { createBoard } from './board.js';
 
@@ -106,11 +106,23 @@ async function initProjectHub(userId, { openGalleryOnLoad = false } = {}) {
     return `<span class="status-pill status-${esc(status)}" style="flex-shrink:0">${esc(label)}: ${esc(statusLabel)}</span>`;
   }
 
+  const localIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  // The intake's saved deadline, while its event date still applies: older orders
+  // keep the date they were given, even if today's rule would differ.
+  function savedDeadline(p) {
+    const intake = p.order_intakes?.[0];
+    const eventDate = p.customer_info?.event_date || intake?.event_date;
+    return intake && eventDate === intake.event_date ? intake.approval_deadline || null : null;
+  }
+
   // "Approval due Sep 1, 2026 for Sep 18, 2026 event"
   function deadlineLine(p) {
     const eventIso = p.customer_info?.event_date || p.order_intakes?.[0]?.event_date;
-    const dl = calcEffectiveDeadline(eventIso, new Date(), leadExtraFor(p.customer_info?.country || p.order_intakes?.[0]?.country));
+    let dl = calcEffectiveDeadline(eventIso, new Date(), leadExtraFor(p.customer_info?.country || p.order_intakes?.[0]?.country));
     if (!dl) return '';
+    const saved = savedDeadline(p);
+    if (saved && localIso(new Date()) <= saved) dl = { iso: saved, display: `${formatDate(saved)} at ${approvalTime(saved)}`, rush: false };
     // Rush only matters while a design still needs approving.
     const statuses = [cfgOf(p.flag_config)?.status, cfgOf(p.hole_sign_config)?.status].filter(Boolean);
     const rush = dl.rush && !(statuses.length && statuses.every(st => DONE.includes(st)));
@@ -176,8 +188,8 @@ async function initProjectHub(userId, { openGalleryOnLoad = false } = {}) {
   // event, 24 for Canada, or before the preceding Friday for Sat/Sun/Mon events) - the same date customers are shown
   // in order.js/submitted.js, not the event date itself. customer_info holds
   // the staff-corrected event date; the original intake is the fallback.
-  const approvalIso = (p) => calcApprovalDeadline(p.customer_info?.event_date || p.order_intakes?.[0]?.event_date, leadExtraFor(p.customer_info?.country || p.order_intakes?.[0]?.country))?.iso || null;
-  const localIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const approvalIso = (p) => savedDeadline(p)
+    || calcApprovalDeadline(p.customer_info?.event_date || p.order_intakes?.[0]?.event_date, leadExtraFor(p.customer_info?.country || p.order_intakes?.[0]?.country))?.iso || null;
   const DONE = ['approved', 'sent_to_print', 'shipped'];
 
   function matchesDue(p) {

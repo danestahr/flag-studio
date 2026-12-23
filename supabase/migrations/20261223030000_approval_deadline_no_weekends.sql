@@ -1,6 +1,10 @@
 -- An approval deadline never falls on a weekend: one that would land on Saturday or
 -- Sunday moves to the Friday before. Mirrors calcApprovalDeadline() in
 -- src/intake-shared.js and the copies in the edge functions.
+--
+-- Existing deadlines are left as they are: there is deliberately no backfill, and
+-- the trigger now recalculates only when the event date or country actually changes
+-- (re-saving an order writes both columns even when they are the same).
 
 create or replace function "public"."compute_approval_deadline"("p_event_date" date, "p_country" text)
 returns date
@@ -18,6 +22,17 @@ as $$
   ) s;
 $$;
 
-update "public"."order_intakes"
-  set approval_deadline = public.compute_approval_deadline(event_date, country)
-  where approval_deadline is distinct from public.compute_approval_deadline(event_date, country);
+create or replace function "public"."order_intakes_set_approval_deadline"()
+returns trigger
+language plpgsql
+as $$
+begin
+  if tg_op = 'UPDATE'
+     and new.event_date is not distinct from old.event_date
+     and new.country is not distinct from old.country then
+    return new;
+  end if;
+  new.approval_deadline := public.compute_approval_deadline(new.event_date, new.country);
+  return new;
+end;
+$$;
