@@ -12,7 +12,7 @@ import { loadAllFlags } from './svgLoader.js';
 import { hydrateFlagStateForProject, buildFlagsPrintZip } from './flags/print-export.js';
 import { toast } from './toast.js';
 import { esc, trackingLinkHtml } from './dom-utils.js';
-import { calcEffectiveDeadline, leadExtraFor, formatDate } from './intake-shared.js';
+import { calcEffectiveDeadline, leadExtraFor, formatDate, savedDeadlineFor } from './intake-shared.js';
 import { confirmPrestigeSend } from './prestige-send-modal.js';
 import { STATUS_LABEL, deliveryLineHtml } from './status-labels.js';
 
@@ -280,7 +280,8 @@ function renderToolCards() {
 function rushBannerHtml(productType, status) {
   if (productType !== 'flags' || ['approved', 'sent_to_print'].includes(status)) return '';
   const eventIso = _project?.customer_info?.event_date || _intake?.event_date;
-  const dl = calcEffectiveDeadline(eventIso, new Date(), leadExtraFor(_project?.customer_info?.country || _intake?.country));
+  const dl = calcEffectiveDeadline(eventIso, new Date(), leadExtraFor(_project?.customer_info?.country || _intake?.country),
+    savedDeadlineFor(_intake, eventIso, _project?.customer_info?.country || _intake?.country));
   if (!dl?.rush) return '';
   return `<div class="draft-card-meta"><span class="rush-badge">RUSH</span></div>
     <div class="draft-card-meta">Approval due ${esc(dl.display)} for ${esc(formatDate(eventIso))} delivery</div>`;

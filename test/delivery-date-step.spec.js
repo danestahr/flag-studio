@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { stripTypeScriptTypes } from 'node:module';
 import {
   leadExtraFor, calcApprovalDeadline, calcEffectiveDeadline, renderDeliveryAssessment, deliveryAckText, renderDeadlineCallout,
-  earliestDeliveryDate, earliestStandardDate, subtractBusinessDays, previousFriday, assessAcks, renderRushAck, renderLateAck, RUSH_FEE, approvalTime,
+  earliestDeliveryDate, earliestStandardDate, subtractBusinessDays, previousFriday, assessAcks, renderRushAck, renderLateAck, RUSH_FEE, approvalTime, savedDeadlineFor, deadlineDisplay,
 } from '../src/intake-shared.js';
 
 // The delivery date moved from step 1 ("Event Date") to a "Delivery" group on step 2. It is
@@ -46,19 +46,19 @@ test('the shared callout shows the deadline, the rush disclaimer, the Canada not
   expect(std).toContain('Artwork Approval Deadline');
   expect(std).not.toContain('Your artwork');
   expect(std).toContain('February 19, 2027');
-  expect(std).toContain('Flags must be approved by February 19, 2027 at 10:00 AM CST to avoid a rush fee and ensure an on-time delivery.');
+  expect(std).toContain('Flags must be approved by February 19, 2027 at 10:00 AM CT to avoid a rush fee and ensure an on-time delivery.');
   expect(std).not.toContain('by this date');
   expect(std).not.toContain('Canadian orders');
 
   const ca = renderDeliveryAssessment('2027-03-10', 'CA', NOW);
   expect(ca).toContain('February 12, 2027');
-  expect(ca).toContain('Flags must be approved by February 12, 2027 at 10:00 AM CST to avoid a rush fee');
+  expect(ca).toContain('Flags must be approved by February 12, 2027 at 10:00 AM CT to avoid a rush fee');
   expect(ca).toContain('Canadian orders include an extra 7 days for customs');
 
   const rush = renderDeliveryAssessment('2026-12-02', 'US', NOW);
   expect(rush).toContain('Rush Order — Artwork Approval Deadline');
   expect(rush).toContain('November 20, 2026');
-  expect(rush).toContain('Flags must be approved by November 20, 2026 at 10:00 AM CST and will have an additional $199 rush fee to ensure an on-time delivery.');
+  expect(rush).toContain('Flags must be approved by November 20, 2026 at 10:00 AM CT and will have an additional $199 rush fee to ensure an on-time delivery.');
 
   const expired = renderDeliveryAssessment('2026-11-25', 'US', NOW);
   expect(expired).toContain("This delivery date can't be met");
@@ -126,24 +126,24 @@ test("when a date can't be met the tile gives the message and the fastest-delive
 
 test('a deadline of today or tomorrow reads "Today" / "Tomorrow" in the tile; anything else shows the date', () => {
   const dateOf = (delivery, country = 'US') => (renderDeliveryAssessment(delivery, country, NOW).match(/deadline-callout-date">([^<]+)</) || [])[1];
-  expect(dateOf('2026-12-03')).toBe('Today at 12:00 PM CST');  // US: Dec 3 - 17 = Nov 16
-  expect(dateOf('2026-12-04')).toBe('Tomorrow at 12:00 PM CST');  // Fri Dec 4 - 17 = Nov 17
-  expect(dateOf('2026-12-07')).toBe('Tomorrow at 12:00 PM CST');  // Monday counts from the Friday before (Dec 4): also Nov 17
-  expect(dateOf('2026-12-10')).toBe('November 23, 2026 at 12:00 PM CST'); // Thu Dec 10 - 17
+  expect(dateOf('2026-12-03')).toBe('Today at 12:00 PM CT');  // US: Dec 3 - 17 = Nov 16
+  expect(dateOf('2026-12-04')).toBe('Tomorrow at 12:00 PM CT');  // Fri Dec 4 - 17 = Nov 17
+  expect(dateOf('2026-12-07')).toBe('Tomorrow at 12:00 PM CT');  // Monday counts from the Friday before (Dec 4): also Nov 17
+  expect(dateOf('2026-12-10')).toBe('November 23, 2026 at 12:00 PM CT'); // Thu Dec 10 - 17
 });
 
 test('the note names the approval date; when it is today or tomorrow it says so', () => {
   const note = (d, c = 'US') => (renderDeliveryAssessment(d, c, NOW).match(/deadline-callout-note">([^<]+)</) || [])[1];
-  expect(note('2026-12-03')).toBe('Flags must be approved by today at 12:00 PM CST to avoid a rush fee and ensure an on-time delivery.');
-  expect(note('2026-12-04')).toBe('Flags must be approved by tomorrow at 12:00 PM CST to avoid a rush fee and ensure an on-time delivery.');
-  expect(note('2026-12-10')).toBe('Flags must be approved by November 23, 2026 at 12:00 PM CST to avoid a rush fee and ensure an on-time delivery.');
+  expect(note('2026-12-03')).toBe('Flags must be approved by today at 12:00 PM CT to avoid a rush fee and ensure an on-time delivery.');
+  expect(note('2026-12-04')).toBe('Flags must be approved by tomorrow at 12:00 PM CT to avoid a rush fee and ensure an on-time delivery.');
+  expect(note('2026-12-10')).toBe('Flags must be approved by November 23, 2026 at 12:00 PM CT to avoid a rush fee and ensure an on-time delivery.');
 });
 
 test('the deadline acknowledgment names the approval date and the delivery date', () => {
-  expect(deliveryAckText('2027-03-10', 'US', NOW)).toBe('I understand that final artwork must be approved by February 19, 2027 at 10:00 AM CST for my flags to arrive by my delivery date on March 10, 2027.');
-  expect(deliveryAckText('2027-03-10', 'CA', NOW)).toContain('approved by February 12, 2027 at 10:00 AM CST');
-  expect(deliveryAckText('2026-12-03', 'US', NOW)).toContain('approved by today at 12:00 PM CST');
-  expect(deliveryAckText('2026-12-04', 'US', NOW)).toContain('approved by tomorrow at 12:00 PM CST');
+  expect(deliveryAckText('2027-03-10', 'US', NOW)).toBe('I understand that final artwork must be approved by February 19, 2027 at 10:00 AM CT for my flags to arrive by my delivery date on March 10, 2027.');
+  expect(deliveryAckText('2027-03-10', 'CA', NOW)).toContain('approved by February 12, 2027 at 10:00 AM CT');
+  expect(deliveryAckText('2026-12-03', 'US', NOW)).toContain('approved by today at 12:00 PM CT');
+  expect(deliveryAckText('2026-12-04', 'US', NOW)).toContain('approved by tomorrow at 12:00 PM CT');
   expect(deliveryAckText('2026-12-02', 'US', NOW)).not.toContain('rush'); // the rush fee has its own checkbox
 });
 
@@ -208,8 +208,8 @@ test('previousFriday moves Saturday and Sunday back and leaves weekdays alone', 
 });
 
 test('due time is 10 AM Central on a Friday, noon Monday-Thursday, and never on a weekend', () => {
-  expect(approvalTime('2026-11-20')).toBe('10:00 AM CST');
-  for (const day of ['2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19']) expect(approvalTime(day)).toBe('12:00 PM CST');
+  expect(approvalTime('2026-11-20')).toBe('10:00 AM CT');
+  for (const day of ['2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19']) expect(approvalTime(day)).toBe('12:00 PM CT');
   const edge = new Function(`${readShared('approval-time')}\nreturn approvalTime;`)();
   for (const day of days([2026, 0, 1], [2028, 11, 31])) {
     for (const extra of [0, 7]) {
@@ -420,7 +420,7 @@ test.describe('order form', () => {
       await open(page, 2, draft);
       await expect(page.locator('#f-deliveryDate')).toHaveValue(draft.eventDate);
       await expect(callout(page).locator('.deadline-callout-label')).toHaveText(label);
-      await expect(callout(page).locator('.deadline-callout-date')).toHaveText(new RegExp(`^${date} at (10:00 AM|12:00 PM) CST$`));
+      await expect(callout(page).locator('.deadline-callout-date')).toHaveText(new RegExp(`^${date} at (10:00 AM|12:00 PM) CT$`));
       if (extra) await expect(callout(page)).toContainText(extra);
     });
   }
@@ -452,7 +452,7 @@ test.describe('order form', () => {
     await page.locator('#deliveryAssess [data-use-date]').first().click();
     await expect(page.locator('#f-deliveryDate')).toHaveValue('2026-11-26');
     await expect(page.locator('#deliveryAssess .deadline-callout-label')).toHaveText('Rush Order — Artwork Approval Deadline');
-    await expect(page.locator('#deliveryAssess .deadline-callout-date')).toHaveText('Today at 12:00 PM CST');
+    await expect(page.locator('#deliveryAssess .deadline-callout-date')).toHaveText('Today at 12:00 PM CT');
     await expect(page.locator('#deliveryAssess [data-use-date]')).toHaveCount(0);
   });
 
@@ -461,7 +461,7 @@ test.describe('order form', () => {
     await page.locator('#deliveryAssess [data-use-date]').nth(1).click();
     await expect(page.locator('#f-deliveryDate')).toHaveValue('2026-12-03');
     await expect(page.locator('#deliveryAssess .deadline-callout-label')).toHaveText('Artwork Approval Deadline');
-    await expect(page.locator('#deliveryAssess .deadline-callout-date')).toHaveText('Today at 12:00 PM CST');
+    await expect(page.locator('#deliveryAssess .deadline-callout-date')).toHaveText('Today at 12:00 PM CT');
     await expect(page.locator('#deliveryAssess .deadline-callout.rush')).toHaveCount(0);
   });
 
@@ -478,14 +478,14 @@ test.describe('order form', () => {
 
   test('changing the date updates the callout in place; switching to Canada recalculates it', async ({ page }) => {
     await open(page, 2, { eventDate: '2027-03-10' });
-    await expect(callout(page).locator('.deadline-callout-date')).toHaveText('February 19, 2027 at 10:00 AM CST');
+    await expect(callout(page).locator('.deadline-callout-date')).toHaveText('February 19, 2027 at 10:00 AM CT');
     await page.locator('#f-deliveryDate').fill('2026-12-02');
     await expect(callout(page).locator('.deadline-callout-label')).toHaveText('Rush Order — Artwork Approval Deadline');
-    await expect(callout(page).locator('.deadline-callout-date')).toHaveText('November 20, 2026 at 10:00 AM CST');
+    await expect(callout(page).locator('.deadline-callout-date')).toHaveText('November 20, 2026 at 10:00 AM CT');
     await page.locator('#f-deliveryDate').fill('2027-03-10');
     await page.evaluate(() => window.selectCountry('CA'));
     await expect(page.locator('#f-deliveryDate')).toHaveValue('2027-03-10'); // the date survives the country switch
-    await expect(callout(page).locator('.deadline-callout-date')).toHaveText('February 12, 2027 at 10:00 AM CST');
+    await expect(callout(page).locator('.deadline-callout-date')).toHaveText('February 12, 2027 at 10:00 AM CT');
     await expect(callout(page)).toContainText('Canadian orders include an extra 7 days');
   });
 
@@ -495,9 +495,9 @@ test.describe('order form', () => {
     expect(titles.slice(0, 3)).toEqual(['Event Details', 'Contact & Shipping', 'Delivery']);
     const delivery = page.locator('.rs-section:has(.rs-section-title:text-is("Delivery"))');
     await expect(delivery).toContainText('Delivery DateMarch 10, 2027');
-    await expect(delivery).toContainText('Artwork approval dueFebruary 12, 2027 at 10:00 AM CST');
+    await expect(delivery).toContainText('Artwork approval dueFebruary 12, 2027 at 10:00 AM CT');
     await expect(page.locator('.rs-section:has(.rs-section-title:text-is("Event Details"))')).not.toContainText('Event Date');
-    await expect(page.locator('#f-ackDeadline .ack-text')).toContainText('approved by February 12, 2027 at 10:00 AM CST for my flags to arrive by my delivery date on March 10, 2027');
+    await expect(page.locator('#f-ackDeadline .ack-text')).toContainText('approved by February 12, 2027 at 10:00 AM CT for my flags to arrive by my delivery date on March 10, 2027');
   });
 
   for (const [name, eventDate, expected] of [
@@ -548,7 +548,7 @@ test.describe('order form', () => {
       expect(noteTop).toBeGreaterThanOrEqual(fieldBottom - 8);
       expect(noteTop).toBeLessThan(tileTop);
       // the tile is for the Friday: Dec 11 - 17 days = Nov 24, a standard deadline
-      await expect(page.locator('#deliveryAssess .deadline-callout-date')).toHaveText('November 24, 2026 at 12:00 PM CST');
+      await expect(page.locator('#deliveryAssess .deadline-callout-date')).toHaveText('November 24, 2026 at 12:00 PM CT');
     });
   }
 
@@ -621,4 +621,16 @@ test.describe('order form', () => {
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('flagstudio.orderDraft.v1')));
     expect([saved.ackDeadline, saved.ackRush, saved.ackLate]).toEqual([false, false, false]);
   });
+});
+
+test('an order keeps its saved deadline until its delivery date or country changes', () => {
+  const intake = { event_date: '2027-03-10', country: 'US', approval_deadline: '2027-02-21' }; // a Sunday, saved under the old rule
+  expect(savedDeadlineFor(intake, '2027-03-10', 'US')).toBe('2027-02-21');
+  expect(savedDeadlineFor(intake, '2027-03-11', 'US')).toBeNull();
+  expect(savedDeadlineFor(intake, '2027-03-10', 'CA')).toBeNull();
+  // No due time on a weekend date, and it is not a rush until that date has passed.
+  expect(deadlineDisplay('2027-02-21')).toBe('February 21, 2027');
+  const on = calcEffectiveDeadline('2027-03-10', new Date(2027, 1, 20), 0, '2027-02-21');
+  expect(on).toMatchObject({ iso: '2027-02-21', rush: false });
+  expect(calcEffectiveDeadline('2027-03-10', new Date(2027, 1, 22), 0, '2027-02-21').rush).toBe(true);
 });

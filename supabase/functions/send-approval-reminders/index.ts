@@ -1,4 +1,4 @@
-import { approvalTime } from '../_shared/approval-time.ts';
+import { atApprovalTime } from '../_shared/approval-time.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { logEmail } from '../_shared/email-log.ts';
 import { esc, wrapEmailHtml, ctaButton, linkFallback, PLAIN_TEXT_FOOTER } from '../_shared/email-layout.ts';
@@ -95,7 +95,7 @@ function formatDate(iso: string): string {
 }
 
 function formatDue(iso: string): string {
-  return `${formatDate(iso)} at ${approvalTime(iso)}`;
+  return `${formatDate(iso)}${atApprovalTime(iso)}`;
 }
 
 function whenPhrase(days: number): string {

@@ -52,8 +52,22 @@ export function formatDate(isoDate) {
 
 // Approvals are due at 10 AM Central on a Friday and at noon Central Monday-Thursday
 // (a deadline never falls on a weekend). Mirrors supabase/functions/_shared/approval-time.ts.
+// '' for a weekend date: only deadlines saved before the weekend rule have one, and they carry no time.
 export function approvalTime(iso) {
-  return new Date(`${iso}T00:00:00Z`).getUTCDay() === 5 ? '10:00 AM CST' : '12:00 PM CST';
+  const dow = new Date(`${iso}T00:00:00Z`).getUTCDay();
+  if (dow === 0 || dow === 6) return '';
+  return dow === 5 ? '10:00 AM CT' : '12:00 PM CT';
+}
+
+export const atApprovalTime = iso => (approvalTime(iso) ? ` at ${approvalTime(iso)}` : '');
+export const deadlineDisplay = iso => `${formatDate(iso)}${atApprovalTime(iso)}`;
+
+// The approval deadline already saved on an order intake ({ event_date, country,
+// approval_deadline }), or null once the delivery date or country differs from it.
+// Older orders keep the date they were given, even where today's rule would differ.
+export function savedDeadlineFor(intake, eventDateIso, country) {
+  if (!intake?.approval_deadline || intake.event_date !== eventDateIso) return null;
+  return (intake.country || 'US') === (country || 'US') ? intake.approval_deadline : null;
 }
 
 // Weekend/Monday events count from the preceding Friday, then `days` back. A result that
@@ -69,7 +83,7 @@ function daysBeforeWorkingFriday(eventDateIso, days) {
   deadline.setDate(deadline.getDate() - days);
   const iso = `${deadline.getFullYear()}-${String(deadline.getMonth() + 1).padStart(2, '0')}-${String(deadline.getDate()).padStart(2, '0')}`;
   const due = previousFriday(iso);
-  return { iso: due, display: `${formatDate(due)} at ${approvalTime(due)}` };
+  return { iso: due, display: deadlineDisplay(due) };
 }
 
 // Saturday/Sunday -> the Friday before; a weekday comes back unchanged.
@@ -110,8 +124,8 @@ export function calcApprovalDeadline(eventDateIso, extra = 0) {
 
 // Standard deadline, or the rush one (10 days before the working Friday) once
 // today is past the standard deadline. Mirrors rush logic in send-prestige-order.
-export function calcEffectiveDeadline(eventDateIso, now = new Date(), extra = 0) {
-  const std = calcApprovalDeadline(eventDateIso, extra);
+export function calcEffectiveDeadline(eventDateIso, now = new Date(), extra = 0, savedIso = null) {
+  const std = savedIso ? { iso: savedIso, display: deadlineDisplay(savedIso) } : calcApprovalDeadline(eventDateIso, extra);
   if (!std) return null;
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   if (today <= std.iso) return { ...std, rush: false };
@@ -303,7 +317,7 @@ const unmeetableMessage = iso => `${formatDate(iso)} is within the standard prod
 function deadlineText(iso, display, now) {
   const pad = n => String(n).padStart(2, '0');
   const day = off => { const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + off); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
-  const at = ` at ${approvalTime(iso)}`;
+  const at = atApprovalTime(iso);
   return iso === day(0) ? `Today${at}` : iso === day(1) ? `Tomorrow${at}` : display;
 }
 
@@ -337,10 +351,10 @@ function renderDateOptions(now, extra, withTitle = true) {
 // withButtons (step 2): when the date can't be met, show nothing but the two buttons (fastest
 // delivery / avoid rush fees) instead of a tile; the same buttons follow the notice shown when a
 // typed date is rejected. Without it (the review step) an unmeetable date gets a plain message.
-export function renderDeliveryAssessment(deliveryDateIso, country, now = new Date(), rejectedDateIso = null, withButtons = false, alert = false) {
+export function renderDeliveryAssessment(deliveryDateIso, country, now = new Date(), rejectedDateIso = null, withButtons = false, alert = false, savedIso = null) {
   const extra = leadExtraFor(country);
   const options = withButtons ? renderDateOptions(now, extra) : '';
-  const dl = deliveryDateIso ? calcEffectiveDeadline(deliveryDateIso, now, extra) : null;
+  const dl = deliveryDateIso ? calcEffectiveDeadline(deliveryDateIso, now, extra, savedIso) : null;
   // The customer typed a date (rejectedDateIso) earlier than the earliest we can fulfil: the field
   // kept its previous value, and the same tile says why, above that value's own message.
   const notice = rejectedDateIso
@@ -392,8 +406,8 @@ export const RUSH_FEE = '$199';
 //              days before it): little or no buffer before the event
 //   afterEvent the delivery date is after the event itself (a subset of late)
 // A date that can't be met at all gets none of these: it can't be submitted.
-export function assessAcks({ eventDate, syncedEventDate, country } = {}, now = new Date()) {
-  const dl = eventDate ? calcEffectiveDeadline(eventDate, now, leadExtraFor(country)) : null;
+export function assessAcks({ eventDate, syncedEventDate, country, savedDeadline } = {}, now = new Date()) {
+  const dl = eventDate ? calcEffectiveDeadline(eventDate, now, leadExtraFor(country), savedDeadlineFor(savedDeadline, eventDate, country)) : null;
   const usable = !!dl && !dl.expired;
   const standard = syncedEventDate ? subtractBusinessDays(syncedEventDate, 2) : null;
   return {
@@ -405,8 +419,8 @@ export function assessAcks({ eventDate, syncedEventDate, country } = {}, now = n
 }
 
 // Wording of the review step's deadline acknowledgment (always shown).
-export function deliveryAckText(deliveryDateIso, country, now = new Date()) {
-  const dl = deliveryDateIso ? calcEffectiveDeadline(deliveryDateIso, now, leadExtraFor(country)) : null;
+export function deliveryAckText(deliveryDateIso, country, now = new Date(), savedIso = null) {
+  const dl = deliveryDateIso ? calcEffectiveDeadline(deliveryDateIso, now, leadExtraFor(country), savedIso) : null;
   return `I understand that final artwork must be approved by ${dl ? deadlineText(dl.iso, dl.display, now).replace(/^To/, 'to') : 'the date above'} for my flags to arrive by my delivery date${deliveryDateIso ? ` on ${formatDate(deliveryDateIso)}` : ''}.`;
 }
 

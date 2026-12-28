@@ -26,7 +26,7 @@ export function inHandDateIso(iso: string): string {
 // extra week for customs). Mirrors calcEffectiveDeadline() in src/intake-shared.js.
 // Compared in UTC against `refIso` (YYYY-MM-DD, default today) - pass the approval date to
 // judge an order by when it was approved rather than today.
-export function isRush(iso: string, country = 'US', refIso?: string): boolean {
+export function isRush(iso: string, country = 'US', refIso?: string, savedDeadline?: string | null): boolean {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
   if (!m) return false;
   const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
@@ -34,5 +34,6 @@ export function isRush(iso: string, country = 'US', refIso?: string): boolean {
   dt.setUTCDate(dt.getUTCDate() - back - 17 - (country === 'CA' ? 7 : 0));
   // A deadline never falls on a weekend: move to the Friday before.
   dt.setUTCDate(dt.getUTCDate() - ({ 6: 1, 0: 2 }[dt.getUTCDay() as 0 | 6] ?? 0));
-  return (refIso || new Date().toISOString().slice(0, 10)) > dt.toISOString().slice(0, 10);
+  // An order's saved deadline wins over the computed one.
+  return (refIso || new Date().toISOString().slice(0, 10)) > (savedDeadline || dt.toISOString().slice(0, 10));
 }

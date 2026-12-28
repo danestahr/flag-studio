@@ -79,17 +79,21 @@ async function projectExists(projectId: string): Promise<boolean> {
 
 // Event (delivery) date and shipping country for the project (staff-corrected
 // customer_info first). The date is '' when there isn't one; the country defaults to US.
-async function eventDateAndCountry(projectId: string): Promise<{ iso: string; country: string }> {
+async function eventDateAndCountry(projectId: string): Promise<{ iso: string; country: string; savedDeadline: string | null }> {
   const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=customer_info,order_intakes(event_date,country)&limit=1`,
+    `${SUPABASE_URL}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=customer_info,order_intakes(event_date,country,approval_deadline)&limit=1`,
     { headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` } },
   );
-  if (!res.ok) return { iso: '', country: 'US' };
+  if (!res.ok) return { iso: '', country: 'US', savedDeadline: null };
   const [row] = await res.json();
   const iso = (row?.customer_info?.event_date || row?.order_intakes?.[0]?.event_date || '').slice(0, 10);
+  const intake = row?.order_intakes?.[0];
+  const country = row?.customer_info?.country || intake?.country || 'US';
   return {
     iso: /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : '',
-    country: row?.customer_info?.country || row?.order_intakes?.[0]?.country || 'US',
+    country,
+    // Only while the delivery date and country it was saved for still apply.
+    savedDeadline: intake?.event_date === iso && (intake?.country || 'US') === country ? intake?.approval_deadline ?? null : null,
   };
 }
 
@@ -180,7 +184,7 @@ serve(async (req) => {
       else console.error('summary upload failed', sRes.status, await sRes.text());
     }
 
-    const { iso: eventIso, country } = await eventDateAndCountry(projectId);
+    const { iso: eventIso, country, savedDeadline } = await eventDateAndCountry(projectId);
     const inHandIso = inHandDateIso(eventIso);
     const { variationCount, flagCount } = await flagCounts(projectId);
     const fields = {
@@ -256,7 +260,7 @@ serve(async (req) => {
     const name = projectName;
     if (note && !(await isStaffCaller(req.headers.get('Authorization') ?? ''))) note = '';
     const dateLabel = inHandIso ? `${inHandIso.slice(5, 7)}/${inHandIso.slice(8, 10)}/${inHandIso.slice(2, 4)}` : '';
-    const subject = `${isTest ? '[TEST] ' : ''}${isRush(eventIso, country) ? 'RUSH - ' : ''}${dateLabel ? dateLabel + ' ' : ''}-Golf Status Order- ${name}`;
+    const subject = `${isTest ? '[TEST] ' : ''}${isRush(eventIso, country, undefined, savedDeadline) ? 'RUSH - ' : ''}${dateLabel ? dateLabel + ' ' : ''}-Golf Status Order- ${name}`;
     const html = wrapEmailHtml({
       title: name,
       bodyHtml: `<p style="margin:0 0 20px;color:#333;font-size:15px;line-height:1.6;">

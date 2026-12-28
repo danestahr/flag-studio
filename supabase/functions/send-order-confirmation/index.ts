@@ -1,4 +1,4 @@
-import { approvalTime } from '../_shared/approval-time.ts';
+import { atApprovalTime } from '../_shared/approval-time.ts';
 import { logEmail } from '../_shared/email-log.ts';
 import { testRedirect } from '../_shared/test-to.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
@@ -48,6 +48,7 @@ interface Shipping {
 }
 
 interface OrderPayload {
+  approvalDeadline?: string; // only set for an order with a saved deadline
   contactName: string;
   contactEmail: string;
   courseName?: string;
@@ -101,6 +102,15 @@ function calcApprovalDeadline(eventDateIso: string, country?: string): { iso: st
   return { iso, display };
 }
 
+// A resumed order keeps the deadline already saved on it, which the caller passes along.
+function approvalDeadlineFor(p: OrderPayload): { iso: string; display: string } | null {
+  const computed = calcApprovalDeadline(p.eventDate, p.shipping?.country);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(p.approvalDeadline ?? '')) return computed;
+  const iso = p.approvalDeadline!;
+  const display = new Date(`${iso}T00:00:00`).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+  return { iso, display };
+}
+
 function daysUntil(isoDate: string): number {
   const [y, m, d] = isoDate.split('-').map(Number);
   const target = new Date(y, m - 1, d);
@@ -128,7 +138,7 @@ function formatSetup(s: string | undefined): string {
 }
 
 function buildHtml(p: OrderPayload): string {
-  const deadline = calcApprovalDeadline(p.eventDate, p.shipping?.country);
+  const deadline = approvalDeadlineFor(p);
   const days = deadline ? daysUntil(deadline.iso) : null;
   const isUrgent = days !== null && days <= 21;
 
@@ -162,7 +172,7 @@ function buildHtml(p: OrderPayload): string {
       <p style="margin:0 0 4px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:${deadlineColor};">
         ${isUrgent ? '⚠ ' : ''}Artwork Approval Deadline
       </p>
-      <p style="margin:0 0 8px;font-size:20px;font-weight:700;color:${deadlineColor};">${esc(deadline.display)} at ${approvalTime(deadline.iso)}</p>
+      <p style="margin:0 0 8px;font-size:20px;font-weight:700;color:${deadlineColor};">${esc(deadline.display)}${atApprovalTime(deadline.iso)}</p>
       <p style="margin:0;font-size:13px;color:#666;line-height:1.5;">
         Final artwork must be approved by this date and time to avoid rush fees. This is ${daysBefore(p.shipping?.country)} days before your delivery date${
           [0, 1, 6].includes(new Date(p.eventDate + 'T00:00:00').getDay()) ? ' (counted from the Friday before your delivery date, since it falls on a weekend or Monday)' : ''
@@ -232,7 +242,7 @@ function buildHtml(p: OrderPayload): string {
 }
 
 function buildText(p: OrderPayload): string {
-  const deadline = calcApprovalDeadline(p.eventDate, p.shipping?.country);
+  const deadline = approvalDeadlineFor(p);
   const lines = [
     `Hi ${p.contactName}, thanks for submitting your order!`,
     `We've received everything and will be in touch once your proof is ready for review.`,
@@ -241,7 +251,7 @@ function buildText(p: OrderPayload): string {
 
   if (deadline) {
     lines.push(
-      `Artwork approval deadline: ${deadline.display} at ${approvalTime(deadline.iso)}`,
+      `Artwork approval deadline: ${deadline.display}${atApprovalTime(deadline.iso)}`,
       `(${daysBefore(p.shipping?.country)} days before your delivery date; final artwork must be approved by this date and time to avoid rush fees.)`,
       '',
     );

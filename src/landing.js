@@ -6,7 +6,7 @@ import { initHeaderForSession, injectHeaderCta } from './auth.js';
 import { listProjects, createProject, deleteProject, getMyRole, loadPrestigeScheduleToken } from './supabase.js';
 import { esc } from './dom-utils.js';
 import { STATUS_LABEL, STATUS_GROUPS } from './status-labels.js';
-import { calcApprovalDeadline, calcEffectiveDeadline, leadExtraFor, formatDate, approvalTime } from './intake-shared.js';
+import { calcApprovalDeadline, calcEffectiveDeadline, leadExtraFor, formatDate, savedDeadlineFor } from './intake-shared.js';
 import { renderTemplateGallery } from './template-gallery.js';
 import { createBoard } from './board.js';
 
@@ -108,21 +108,16 @@ async function initProjectHub(userId, { openGalleryOnLoad = false } = {}) {
 
   const localIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-  // The intake's saved deadline, while its event date still applies: older orders
-  // keep the date they were given, even if today's rule would differ.
-  function savedDeadline(p) {
+  const savedDeadline = (p) => {
     const intake = p.order_intakes?.[0];
-    const eventDate = p.customer_info?.event_date || intake?.event_date;
-    return intake && eventDate === intake.event_date ? intake.approval_deadline || null : null;
-  }
+    return savedDeadlineFor(intake, p.customer_info?.event_date || intake?.event_date, p.customer_info?.country || intake?.country);
+  };
 
   // "Approval due Sep 1, 2026 for Sep 18, 2026 event"
   function deadlineLine(p) {
     const eventIso = p.customer_info?.event_date || p.order_intakes?.[0]?.event_date;
-    let dl = calcEffectiveDeadline(eventIso, new Date(), leadExtraFor(p.customer_info?.country || p.order_intakes?.[0]?.country));
+    const dl = calcEffectiveDeadline(eventIso, new Date(), leadExtraFor(p.customer_info?.country || p.order_intakes?.[0]?.country), savedDeadline(p));
     if (!dl) return '';
-    const saved = savedDeadline(p);
-    if (saved && localIso(new Date()) <= saved) dl = { iso: saved, display: `${formatDate(saved)} at ${approvalTime(saved)}`, rush: false };
     // Rush only matters while a design still needs approving.
     const statuses = [cfgOf(p.flag_config)?.status, cfgOf(p.hole_sign_config)?.status].filter(Boolean);
     const rush = dl.rush && !(statuses.length && statuses.every(st => DONE.includes(st)));

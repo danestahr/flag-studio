@@ -10,7 +10,7 @@ import { applyColors, showGsTagVariant, resolveColors } from './render.js';
 import { isDisplayableImage, fileTypeLabel } from './media-utils.js';
 import { extractDominantColors } from './color-extract.js';
 import { scrollToFirstError } from './dom-utils.js';
-import { calcApprovalDeadline, calcEffectiveDeadline, subtractBusinessDays, previousFriday, leadExtraFor, earliestDeliveryDate, renderDeliveryAssessment, deliveryAckText, assessAcks, renderRushAck, renderLateAck, attachAckListeners, RUSH_FEE } from './intake-shared.js';
+import { calcApprovalDeadline, calcEffectiveDeadline, subtractBusinessDays, previousFriday, leadExtraFor, earliestDeliveryDate, renderDeliveryAssessment, deliveryAckText, assessAcks, renderRushAck, renderLateAck, attachAckListeners, RUSH_FEE, savedDeadlineFor } from './intake-shared.js';
 
 const SKIP_VALIDATION = false;
 
@@ -132,6 +132,10 @@ const O = {
   // be swallowed silently (see the .catch() below).
   confirmationEmailFailed: false,
   projectId: null,
+  // { event_date, country, approval_deadline } from a resumed order's intake row (see savedDeadlineFor).
+  savedDeadline: null,
+  // An edit not yet confirmed saved to the server. Kept in the draft so it survives a reload.
+  unsavedEdits: false,
   returnToReview: false,
   errors: {},
 };
@@ -159,8 +163,13 @@ const DRAFT_FIELDS = [
   // Persisted so a refresh after Step 2 keeps updating the same project
   // instead of creating a duplicate (and re-sending the "order started" email).
   'projectId', 'startedNotified',
+  'savedDeadline', 'unsavedEdits',
   'syncedDominantColors', 'syncedColorApplied',
 ];
+
+// A blank form's values, taken before any draft is loaded (see resumeOrder).
+const BLANK_DRAFT = JSON.stringify(Object.fromEntries(DRAFT_FIELDS.map(k => [k, O[k]])));
+const currentSavedDeadline = () => savedDeadlineFor(O.savedDeadline, O.eventDate, O.country);
 
 // Set while the browser's saved order is being discarded, so nothing (the pagehide
 // handler in particular) writes it back on the way out.
@@ -316,7 +325,7 @@ function validate(step) {
     // flags are needed by. Its deadline depends on the shipping country, so it's validated here.
     if (!O.eventDate) errors.eventDate = 'Delivery date is required.';
     else {
-      const dl = calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country));
+      const dl = calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country), currentSavedDeadline());
       if (dl?.expired) errors.eventDate = `This delivery date can't be met. Artwork approval would have been due ${dl.display}, even as a rush. Please choose a later date or contact us to discuss options.`;
     }
   }
@@ -782,7 +791,7 @@ function renderStep2() {
       ${e.eventDate && !O.eventDate ? `<div class="form-error">${esc(e.eventDate)}</div>` : ''}
     </div>
     <div id="deliveryWeekendNote"></div>
-    <div id="deliveryAssess">${renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, !!(e.eventDate && O.eventDate))}</div>
+    <div id="deliveryAssess">${renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, !!(e.eventDate && O.eventDate), currentSavedDeadline())}</div>
     </div>
     </div>`;
 }
@@ -946,11 +955,11 @@ function renderStep5() {
 
   return `
     ${e.submit ? `<div class="submit-error-banner">${esc(e.submit)}</div>` : ''}
-    ${renderDeliveryAssessment(O.eventDate, O.country)}
+    ${renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, false, false, currentSavedDeadline())}
     <div class="review-ack-group">
     <div class="${ack1Cls}" id="f-ackDeadline" onclick="window.toggleAck('deadline')">
       <div class="${ack1CheckCls}"></div>
-      <div class="ack-text">${esc(deliveryAckText(O.eventDate, O.country))}</div>
+      <div class="ack-text">${esc(deliveryAckText(O.eventDate, O.country, new Date(), currentSavedDeadline()))}</div>
     </div>
     ${e.ackDeadline ? `<div class="form-error">${esc(e.ackDeadline)}</div>` : ''}
     ${renderRushAck(O, e)}
@@ -990,7 +999,7 @@ function renderStep5() {
       </div>
       <div class="rs-rows">
         <div class="rs-row"><span class="rs-label">Delivery Date</span><span class="rs-value">${formatDate(O.eventDate) || '<span style="color:var(--gray-400)">—</span>'}</span></div>
-        <div class="rs-row"><span class="rs-label">Artwork approval due</span><span class="rs-value">${esc(calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country))?.display || '')}</span></div>
+        <div class="rs-row"><span class="rs-label">Artwork approval due</span><span class="rs-value">${esc(calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country), currentSavedDeadline())?.display || '')}</span></div>
       </div>
     </div>
 
@@ -1332,7 +1341,7 @@ function attachListeners() {
       const typed = picked;
       e.target.value = O.eventDate;
       const box = document.getElementById('deliveryAssess');
-      if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), typed, true);
+      if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), typed, true, false, currentSavedDeadline());
       return;
     }
     O.eventDate = picked;
@@ -1341,7 +1350,7 @@ function attachListeners() {
     resetAcks();
     delete O.errors.eventDate;
     const box = document.getElementById('deliveryAssess');
-    if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true);
+    if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, false, currentSavedDeadline());
   });
 
   // "Fastest delivery" / "Avoid rush fees" buttons (the tile is re-rendered, so listen on its container).
@@ -1354,7 +1363,7 @@ function attachListeners() {
     delete O.errors.eventDate;
     const input = document.getElementById('f-deliveryDate');
     if (input) input.value = O.eventDate;
-    assessBox.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true);
+    assessBox.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, false, currentSavedDeadline());
   });
 
   // Step 2 inputs
@@ -1534,11 +1543,11 @@ async function persistIntake({ finalize = false } = {}) {
 // device) loses them. Only ever scheduled from a real user edit — never from page load — so merely
 // opening a resume link can't overwrite saved data with a stale local draft. Best-effort, serialized.
 let serverSaveTimer = null, serverSaving = false, serverSavePending = false;
-let serverDirty = false; // an edit has been made that isn't confirmed saved yet
 // delay: discrete picks (clicks) save almost at once; typing waits briefly for a pause between keystrokes.
 function scheduleServerSave(delay = 500) {
   if (discardingDraft || !O.projectId || O.submitted || O.submitting || O.betaStep || O.syncStep) return;
-  serverDirty = true;
+  O.unsavedEdits = true;
+  saveDraft();
   clearTimeout(serverSaveTimer);
   serverSaveTimer = setTimeout(runServerSave, delay);
 }
@@ -1551,7 +1560,7 @@ async function runServerSave() {
   serverSaving = true;
   try {
     await persistIntake();
-    if (!serverSaveTimer && !serverSavePending) serverDirty = false;
+    if (!serverSaveTimer && !serverSavePending) { O.unsavedEdits = false; saveDraft(); }
   }
   catch (err) { console.warn('Autosave to server failed', err); }
   finally {
@@ -1578,7 +1587,7 @@ async function saveStartedOrder() {
         shipping: buildShipping(),
         projectId,
         projectUrl: `${window.location.origin}/project?project=${projectId}`,
-      approvalDeadline: calcApprovalDeadline(O.eventDate, leadExtraFor(O.country))?.iso || '',
+      approvalDeadline: currentSavedDeadline() || calcApprovalDeadline(O.eventDate, leadExtraFor(O.country))?.iso || '',
       }).catch(err => console.warn('Order started notification failed', err));
       // Customer-facing copy with the "continue your order" link.
       sendOrderStarted(projectId).catch(err => console.warn('Order started email failed', err));
@@ -1598,6 +1607,8 @@ window.startNewOrder = async function () {
   lines.push(O.projectId && O.startedNotified
     ? 'Your current order stays saved. You can return to it with the link in your order email.'
     : 'Your current order has not been saved yet and will be discarded.');
+  const canSave = !Object.keys(validate(1)).length && !Object.keys(validate(2)).length;
+  if (O.projectId && O.unsavedEdits && !canSave) lines.push('', 'Your latest changes can’t be saved because some required details are missing or invalid. They will be lost.');
   if (O.logoFiles.length) lines.push('', 'Logos you added here are not uploaded yet and will need to be added again.');
   if (inProgress && !window.confirm(lines.join('\n'))) return;
 
@@ -1607,7 +1618,7 @@ window.startNewOrder = async function () {
   serverSavePending = false;
   // Push unsaved edits first. Only when there are some: re-sending an untouched
   // draft could overwrite newer details saved from another device.
-  if (O.projectId && serverDirty && !Object.keys(validate(1)).length && !Object.keys(validate(2)).length) {
+  if (O.projectId && O.unsavedEdits && canSave) {
     try {
       // Not persistIntake: that would re-create a project staff had deleted.
       await saveOrderIntake(O.projectId, buildIntakePayload(), false);
@@ -1734,6 +1745,7 @@ window.orderSubmit = async function () {
     await persistIntake({ finalize: true });
 
     sendOrderConfirmation({
+      approvalDeadline: currentSavedDeadline() || '',
       contactName: O.contactName,
       contactEmail: O.contactEmail,
       courseName: O.courseName || '',
@@ -2021,20 +2033,21 @@ async function resumeOrder(projectId) {
   catch (err) { console.warn('Could not load order to resume', err); }
   if (sameDraft) {
     // This browser already has a draft for the project: keep it, but backfill blanks from the server.
-    if (row) fillBlanksFromRow(row);
+    if (row) {
+      O.savedDeadline = { event_date: row.event_date, country: row.country, approval_deadline: row.approval_deadline };
+      fillBlanksFromRow(row);
+    }
     return;
   }
   if (!row) {
     O.resumeNotice = 'We couldn’t find an order in progress for that link. It may have already been submitted. Start a new order below, or email design@gsds.space and we’ll help.';
     return;
   }
+  // Start from a blank form so nothing from another order's draft carries over.
+  Object.assign(O, JSON.parse(BLANK_DRAFT));
+  O.savedDeadline = { event_date: row.event_date, country: row.country, approval_deadline: row.approval_deadline };
   O.projectId = projectId;
   O.startedNotified = true;   // already got both "started" emails
-  // Not stored on the intake row, so don't carry another order's values over.
-  O.shipMode = 'other';
-  O.courseAddress = null;
-  O.syncedEventDate = '';
-  O.syncedDominantColors = [];
   O.eventName = row.event_name || '';
   O.courseName = row.course_name || '';
   O.eventDate = row.event_date || '';

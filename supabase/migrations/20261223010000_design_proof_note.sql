@@ -1,9 +1,35 @@
 -- Staff can attach a note to a proof. It is shown in the proof email and on
 -- review.html, so it lives on the design row (flags and hole signs are
 -- independent). In admin_send_design_proof(): note = null keeps the current
--- note (the "Update" button), '' clears it.
+-- note (the "Update" button), '' clears it. After requested changes the old
+-- note no longer applies, so null clears it then.
 alter table public.flag_config add column if not exists proof_note text;
 alter table public.hole_sign_config add column if not exists proof_note text;
+
+-- The note goes out under the designer's name, so owners (who can otherwise write
+-- their own design row) must not be able to set it. Only a function that sets the
+-- same session flag used for status changes may write it.
+create or replace function public.prevent_proof_note_write() returns trigger
+  language plpgsql
+  as $$
+begin
+  if new.proof_note is distinct from (case when tg_op = 'UPDATE' then old.proof_note end)
+     and coalesce(current_setting('app.allow_design_status_change', true), 'false') <> 'true' then
+    raise exception 'proof_note cannot be changed directly';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists prevent_flag_config_proof_note_write on public.flag_config;
+create trigger prevent_flag_config_proof_note_write
+  before insert or update on public.flag_config
+  for each row execute function public.prevent_proof_note_write();
+
+drop trigger if exists prevent_hole_sign_config_proof_note_write on public.hole_sign_config;
+create trigger prevent_hole_sign_config_proof_note_write
+  before insert or update on public.hole_sign_config
+  for each row execute function public.prevent_proof_note_write();
 
 -- Replaced rather than overloaded: two signatures would make the existing
 -- two-argument RPC call ambiguous.
@@ -54,12 +80,12 @@ begin
   if target_product_type = 'flags' then
     update public.flag_config
     set status = 'proof_sent', updated_at = now(),
-        proof_note = case when note is null then proof_note else new_note end
+        proof_note = case when note is null and current_status <> 'needs_changes' then proof_note else new_note end
     where project_id = target_project_id;
   else
     update public.hole_sign_config
     set status = 'proof_sent', updated_at = now(),
-        proof_note = case when note is null then proof_note else new_note end
+        proof_note = case when note is null and current_status <> 'needs_changes' then proof_note else new_note end
     where project_id = target_project_id;
   end if;
 
