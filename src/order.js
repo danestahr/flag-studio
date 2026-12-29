@@ -1529,7 +1529,13 @@ async function persistIntake({ finalize = false } = {}) {
       if (O.logoFiles.length) saveLogoFilesToDb(); // re-tag with the new project
     }
     try {
-      await saveOrderIntake(O.projectId, buildIntakePayload(), finalize);
+      const payload = buildIntakePayload();
+      await saveOrderIntake(O.projectId, payload, finalize);
+      // The server recalculates its deadline when either of these changes, so ours no longer applies.
+      if (O.savedDeadline && !savedDeadlineFor(O.savedDeadline, payload.event_date, payload.country)) {
+        O.savedDeadline = null;
+        saveDraft();
+      }
       return O.projectId;
     } catch (err) {
       if (err?.code === 'P0002' && attempt === 0) { O.projectId = null; continue; }

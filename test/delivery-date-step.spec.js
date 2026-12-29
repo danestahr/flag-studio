@@ -478,6 +478,22 @@ test.describe('order form', () => {
     await expect(callout(page).locator('.deadline-callout-date')).toHaveText('February 20, 2027');
   });
 
+  test('an old saved deadline is dropped once a different delivery date has been saved', async ({ page }) => {
+    await page.route('**/rest/v1/rpc/get_order_intake_for_resume', route => route.fulfill({
+      json: { event_date: '2027-03-09', country: 'US', approval_deadline: '2027-02-20' },
+    }));
+    await page.route('**/rest/v1/rpc/save_order_intake', route => route.fulfill({ status: 204 }));
+    await open(page, 2, { eventDate: '2027-03-09', projectId: '00000000-0000-4000-8000-000000000001' });
+    const date = callout(page).locator('.deadline-callout-date');
+    await expect(date).toHaveText('February 20, 2027');
+    const saved = page.waitForResponse('**/rest/v1/rpc/save_order_intake');
+    await page.locator('#f-deliveryDate').fill('2027-03-10');
+    await saved;
+    await expect.poll(() => page.evaluate(key => JSON.parse(localStorage.getItem(key)).savedDeadline, DRAFT_KEY)).toBeNull();
+    await page.locator('#f-deliveryDate').fill('2027-03-09');
+    await expect(date).toHaveText('February 19, 2027 at 10:00 AM CT');
+  });
+
   test('Continue is blocked without a delivery date', async ({ page }) => {
     await open(page, 2, { eventDate: '' });
     await page.evaluate(() => window.orderNext());
