@@ -470,6 +470,14 @@ test.describe('order form', () => {
     await expect(page.locator('#deliveryAssess [data-use-date]')).toHaveText(['Fastest Delivery: December 3, 2026', 'Avoid Rush Fees: December 10, 2026']);
   });
 
+  test('a draft reopened without the resume link shows the deadline saved on its order', async ({ page }) => {
+    await page.route('**/rest/v1/rpc/get_order_intake_for_resume', route => route.fulfill({
+      json: { event_date: '2027-03-09', country: 'US', approval_deadline: '2027-02-20' }, // a Saturday, saved under the old rule
+    }));
+    await open(page, 2, { eventDate: '2027-03-09', projectId: '00000000-0000-4000-8000-000000000001' });
+    await expect(callout(page).locator('.deadline-callout-date')).toHaveText('February 20, 2027');
+  });
+
   test('Continue is blocked without a delivery date', async ({ page }) => {
     await open(page, 2, { eventDate: '' });
     await page.evaluate(() => window.orderNext());

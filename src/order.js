@@ -2026,6 +2026,16 @@ function fillBlanksFromRow(row) {
   }
 }
 
+const savedDeadlineFromRow = row => ({ event_date: row.event_date, country: row.country, approval_deadline: row.approval_deadline });
+
+// A draft reopened without its resume link may predate O.savedDeadline, so read it from the server.
+async function loadSavedDeadline(projectId) {
+  try {
+    const row = await loadOrderIntakeForResume(projectId);
+    if (row) O.savedDeadline = savedDeadlineFromRow(row);
+  } catch (err) { console.warn('Could not load the saved approval deadline', err); }
+}
+
 async function resumeOrder(projectId) {
   const sameDraft = O.projectId === projectId;
   let row = null;
@@ -2034,7 +2044,7 @@ async function resumeOrder(projectId) {
   if (sameDraft) {
     // This browser already has a draft for the project: keep it, but backfill blanks from the server.
     if (row) {
-      O.savedDeadline = { event_date: row.event_date, country: row.country, approval_deadline: row.approval_deadline };
+      O.savedDeadline = savedDeadlineFromRow(row);
       fillBlanksFromRow(row);
     }
     return;
@@ -2045,7 +2055,7 @@ async function resumeOrder(projectId) {
   }
   // Start from a blank form so nothing from another order's draft carries over.
   Object.assign(O, JSON.parse(BLANK_DRAFT));
-  O.savedDeadline = { event_date: row.event_date, country: row.country, approval_deadline: row.approval_deadline };
+  O.savedDeadline = savedDeadlineFromRow(row);
   O.projectId = projectId;
   O.startedNotified = true;   // already got both "started" emails
   O.eventName = row.event_name || '';
@@ -2117,6 +2127,7 @@ async function init() {
   const draftProjectId = O.projectId;
   const resumeId = new URLSearchParams(window.location.search).get('resume');
   if (resumeId && /^[0-9a-f-]{36}$/i.test(resumeId)) await resumeOrder(resumeId);
+  else if (O.projectId) await loadSavedDeadline(O.projectId);
   await loadLogoFilesFromDb(O.projectId !== draftProjectId);
   O.restored = !!(O.projectId || O.eventName.trim());
   render();
