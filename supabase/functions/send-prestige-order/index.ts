@@ -1,7 +1,7 @@
 import { logEmail } from '../_shared/email-log.ts';
 import { encode as base64Encode } from 'https://deno.land/std@0.168.0/encoding/base64.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
-import { wrapEmailHtml, ctaButton, linkFallback, esc } from '../_shared/email-layout.ts';
+import { wrapEmailHtml, ctaButton, linkFallback, esc, noteBlock } from '../_shared/email-layout.ts';
 import { inHandDateIso, isRush } from '../_shared/prestige-dates.ts';
 
 // SENDGRID_API_KEY_2 is the current key; SENDGRID_API_KEY is kept as a fallback
@@ -50,6 +50,23 @@ async function flagCounts(projectId: string): Promise<{ variationCount: number; 
   return { variationCount: items.length, flagCount: items.reduce((n, v) => n + (Number(v?.qty) || 1), 0) };
 }
 
+// Only staff/admin may put free text into the email to Prestige. Role comes from
+// the caller's own JWT, never the request (same as send-print-sheet-ready).
+async function isStaffCaller(authHeader: string): Promise<boolean> {
+  const userRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: authHeader },
+  });
+  if (!userRes.ok) return false;
+  const user = await userRes.json();
+  if (!user?.id) return false;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${user.id}&select=role&limit=1`, {
+    headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` },
+  });
+  if (!res.ok) return false;
+  const rows = await res.json();
+  return ['staff', 'admin'].includes(rows?.[0]?.role);
+}
+
 async function projectExists(projectId: string): Promise<boolean> {
   const res = await fetch(
     `${SUPABASE_URL}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=id&limit=1`,
@@ -62,17 +79,21 @@ async function projectExists(projectId: string): Promise<boolean> {
 
 // Event (delivery) date and shipping country for the project (staff-corrected
 // customer_info first). The date is '' when there isn't one; the country defaults to US.
-async function eventDateAndCountry(projectId: string): Promise<{ iso: string; country: string }> {
+async function eventDateAndCountry(projectId: string): Promise<{ iso: string; country: string; savedDeadline: string | null }> {
   const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=customer_info,order_intakes(event_date,country)&limit=1`,
+    `${SUPABASE_URL}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=customer_info,order_intakes(event_date,country,approval_deadline)&limit=1`,
     { headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` } },
   );
-  if (!res.ok) return { iso: '', country: 'US' };
+  if (!res.ok) return { iso: '', country: 'US', savedDeadline: null };
   const [row] = await res.json();
   const iso = (row?.customer_info?.event_date || row?.order_intakes?.[0]?.event_date || '').slice(0, 10);
+  const intake = row?.order_intakes?.[0];
+  const country = row?.customer_info?.country || intake?.country || 'US';
   return {
     iso: /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : '',
-    country: row?.customer_info?.country || row?.order_intakes?.[0]?.country || 'US',
+    country,
+    // Only while the delivery date and country it was saved for still apply.
+    savedDeadline: intake?.event_date === iso && (intake?.country || 'US') === country ? intake?.approval_deadline ?? null : null,
   };
 }
 
@@ -101,10 +122,12 @@ serve(async (req) => {
       && !clientZipPath.includes('..') && clientZipSize > 0;
     let zipBuffer: ArrayBuffer = new ArrayBuffer(0);
     let summaryBuffer: ArrayBuffer | null = null;
+    let note = '';
     if ((req.headers.get('content-type') ?? '').startsWith('multipart/form-data')) {
       const form = await req.formData();
       const zipPart = form.get('zip');
       const summaryPart = form.get('summary');
+      note = String(form.get('note') ?? '').trim().slice(0, 2000);
       if (!directUpload) zipBuffer = zipPart instanceof File ? await zipPart.arrayBuffer() : new ArrayBuffer(0);
       if (summaryPart instanceof File && summaryPart.size) summaryBuffer = await summaryPart.arrayBuffer();
     } else if (!directUpload) {
@@ -161,7 +184,7 @@ serve(async (req) => {
       else console.error('summary upload failed', sRes.status, await sRes.text());
     }
 
-    const { iso: eventIso, country } = await eventDateAndCountry(projectId);
+    const { iso: eventIso, country, savedDeadline } = await eventDateAndCountry(projectId);
     const inHandIso = inHandDateIso(eventIso);
     const { variationCount, flagCount } = await flagCounts(projectId);
     const fields = {
@@ -235,14 +258,16 @@ serve(async (req) => {
     }
 
     const name = projectName;
+    if (note && !(await isStaffCaller(req.headers.get('Authorization') ?? ''))) note = '';
     const dateLabel = inHandIso ? `${inHandIso.slice(5, 7)}/${inHandIso.slice(8, 10)}/${inHandIso.slice(2, 4)}` : '';
-    const subject = `${isTest ? '[TEST] ' : ''}${isRush(eventIso, country) ? 'RUSH - ' : ''}${dateLabel ? dateLabel + ' ' : ''}-Golf Status Order- ${name}`;
+    const subject = `${isTest ? '[TEST] ' : ''}${isRush(eventIso, country, undefined, savedDeadline) ? 'RUSH - ' : ''}${dateLabel ? dateLabel + ' ' : ''}-Golf Status Order- ${name}`;
     const html = wrapEmailHtml({
       title: name,
       bodyHtml: `<p style="margin:0 0 20px;color:#333;font-size:15px;line-height:1.6;">
       Hey ${TO_NAME},<br><br>
       Here's the flag order for <strong>${name}</strong>. Use the button below to download the files (${zipMb.toFixed(1)} MB zip). It includes everything you should need to know about the order.${summaryBuffer ? ' The Order Summary PDF is attached for quick reference.' : ''}
     </p>
+    ${note ? noteBlock('Note', note) : ''}
     ${ctaButton(esc(landing), 'View Project', false)}
     ${linkFallback(esc(landing))}
     <p style="margin:24px 0 0;color:#999;font-size:13px;line-height:1.6;">
@@ -250,7 +275,7 @@ serve(async (req) => {
     </p>`,
     });
 
-    const text = `Hey ${TO_NAME},\n\nHere's the flag order for ${name}. Use the link below to download the files (${zipMb.toFixed(1)} MB zip). It includes everything you should need to know about the order.${summaryBuffer ? ' The Order Summary PDF is attached for quick reference.' : ''}\n\nDownload files: ${landing}\n\nLet me know if you have any questions!`;
+    const text = `Hey ${TO_NAME},\n\nHere's the flag order for ${name}. Use the link below to download the files (${zipMb.toFixed(1)} MB zip). It includes everything you should need to know about the order.${summaryBuffer ? ' The Order Summary PDF is attached for quick reference.' : ''}${note ? `\n\nNote:\n${note}` : ''}\n\nDownload files: ${landing}\n\nLet me know if you have any questions!`;
 
     const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
       method: 'POST',

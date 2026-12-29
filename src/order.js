@@ -10,7 +10,7 @@ import { applyColors, showGsTagVariant, resolveColors } from './render.js';
 import { isDisplayableImage, fileTypeLabel } from './media-utils.js';
 import { extractDominantColors } from './color-extract.js';
 import { scrollToFirstError } from './dom-utils.js';
-import { calcApprovalDeadline, calcEffectiveDeadline, subtractBusinessDays, previousFriday, leadExtraFor, earliestDeliveryDate, renderDeliveryAssessment, deliveryAckText, assessAcks, renderRushAck, renderLateAck, attachAckListeners, RUSH_FEE } from './intake-shared.js';
+import { calcApprovalDeadline, calcEffectiveDeadline, subtractBusinessDays, previousFriday, leadExtraFor, earliestDeliveryDate, renderDeliveryAssessment, deliveryAckText, assessAcks, renderRushAck, renderLateAck, attachAckListeners, RUSH_FEE, savedDeadlineFor } from './intake-shared.js';
 
 const SKIP_VALIDATION = false;
 
@@ -64,6 +64,10 @@ const O = {
   syncedColorApplied: false,   // guards against re-applying once the customer has picked a style
   step: 1,
   resumeNotice: '',
+  // True when this visit picked up a saved order (local draft or resume link) —
+  // shows the "Start new order" bar (see startNewOrder).
+  restored: false,
+  restartError: '',
   // Step 1
   eventName: '',courseName: '', eventDate: '',
   // Step 2
@@ -128,6 +132,10 @@ const O = {
   // be swallowed silently (see the .catch() below).
   confirmationEmailFailed: false,
   projectId: null,
+  // { event_date, country, approval_deadline } from a resumed order's intake row (see savedDeadlineFor).
+  savedDeadline: null,
+  // An edit not yet confirmed saved to the server. Kept in the draft so it survives a reload.
+  unsavedEdits: false,
   returnToReview: false,
   errors: {},
 };
@@ -155,10 +163,20 @@ const DRAFT_FIELDS = [
   // Persisted so a refresh after Step 2 keeps updating the same project
   // instead of creating a duplicate (and re-sending the "order started" email).
   'projectId', 'startedNotified',
+  'savedDeadline', 'unsavedEdits',
   'syncedDominantColors', 'syncedColorApplied',
 ];
 
+// A blank form's values, taken before any draft is loaded (see resumeOrder).
+const BLANK_DRAFT = JSON.stringify(Object.fromEntries(DRAFT_FIELDS.map(k => [k, O[k]])));
+const currentSavedDeadline = () => savedDeadlineFor(O.savedDeadline, O.eventDate, O.country);
+
+// Set while the browser's saved order is being discarded, so nothing (the pagehide
+// handler in particular) writes it back on the way out.
+let discardingDraft = false;
+
 function saveDraft() {
+  if (discardingDraft) return;
   try {
     const data = {};
     DRAFT_FIELDS.forEach(k => { data[k] = O[k]; });
@@ -195,7 +213,8 @@ function clearDraft() {
 // IndexedDB stores Blobs natively and has a far larger quota, so a refresh
 // restores the actual uploaded files instead of just leaving the customer to
 // re-add them. The whole O.logoFiles array is stored under one fixed key so
-// it's always swapped in/out atomically.
+// it's always swapped in/out atomically, tagged with the project it belongs to
+// so one order's logos never show up on another.
 const LOGO_DB_NAME = 'flagstudio-order-drafts';
 const LOGO_STORE = 'logoFiles';
 const LOGO_DRAFT_KEY = 'draft';
@@ -223,22 +242,27 @@ async function saveLogoFilesToDb() {
     const db = await openLogoDb();
     const records = O.logoFiles.map(lf => ({ name: lf.file.name, type: lf.file.type, blob: lf.file }));
     const tx = db.transaction(LOGO_STORE, 'readwrite');
-    tx.objectStore(LOGO_STORE).put(records, LOGO_DRAFT_KEY);
+    tx.objectStore(LOGO_STORE).put({ projectId: O.projectId, files: records }, LOGO_DRAFT_KEY);
     await txDone(tx);
     db.close();
   } catch (err) { console.warn('Could not save logo files draft', err); }
 }
 
-async function loadLogoFilesFromDb() {
+// switchedProject: a resume link just replaced this browser's draft with a different order.
+async function loadLogoFilesFromDb(switchedProject) {
   try {
     const db = await openLogoDb();
     const tx = db.transaction(LOGO_STORE, 'readonly');
     const getReq = tx.objectStore(LOGO_STORE).get(LOGO_DRAFT_KEY);
-    const records = await new Promise((resolve, reject) => {
+    const stored = await new Promise((resolve, reject) => {
       getReq.onsuccess = () => resolve(getReq.result);
       getReq.onerror = () => reject(getReq.error);
     });
     db.close();
+    // Drafts saved before logos were tagged are a bare array, with no owner recorded.
+    const owner = Array.isArray(stored) ? null : stored?.projectId;
+    if (owner ? owner !== O.projectId : switchedProject) return;
+    const records = Array.isArray(stored) ? stored : stored?.files;
     if (!records || !records.length) return;
     records.forEach(r => {
       const file = new File([r.blob], r.name, { type: r.type });
@@ -301,7 +325,7 @@ function validate(step) {
     // flags are needed by. Its deadline depends on the shipping country, so it's validated here.
     if (!O.eventDate) errors.eventDate = 'Delivery date is required.';
     else {
-      const dl = calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country));
+      const dl = calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country), currentSavedDeadline());
       if (dl?.expired) errors.eventDate = `This delivery date can't be met. Artwork approval would have been due ${dl.display}, even as a rush. Please choose a later date or contact us to discuss options.`;
     }
   }
@@ -376,6 +400,16 @@ function renderProgressDots() {
   }).join('');
 }
 
+// Sits under the stepper: which saved order this is, and any failure to leave it.
+function renderRestoredNote() {
+  const name = O.eventName.trim();
+  const note = O.restored && name
+    ? `<div class="order-project">${esc(name)}</div>`
+    : '';
+  const error = O.restartError ? `<div class="submit-error-banner">${esc(O.restartError)}</div>` : '';
+  return note + error;
+}
+
 function render() {
   renderInner();
   // Shown above whichever screen is up when a ?resume= link didn't resolve
@@ -384,6 +418,9 @@ function render() {
   if (app && O.resumeNotice && !O.submitted) {
     app.insertAdjacentHTML('afterbegin', `<div class="order-wrap"><div class="submit-error-banner">${esc(O.resumeNotice)}</div></div>`);
   }
+  if (app && !O.submitted) app.querySelector('.order-progress')?.insertAdjacentHTML('afterend', renderRestoredNote());
+  const newBtn = document.getElementById('newProjectBtn');
+  if (newBtn) newBtn.disabled = O.submitting;
 }
 
 function renderInner() {
@@ -754,7 +791,7 @@ function renderStep2() {
       ${e.eventDate && !O.eventDate ? `<div class="form-error">${esc(e.eventDate)}</div>` : ''}
     </div>
     <div id="deliveryWeekendNote"></div>
-    <div id="deliveryAssess">${renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, !!(e.eventDate && O.eventDate))}</div>
+    <div id="deliveryAssess">${renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, !!(e.eventDate && O.eventDate), currentSavedDeadline())}</div>
     </div>
     </div>`;
 }
@@ -918,11 +955,11 @@ function renderStep5() {
 
   return `
     ${e.submit ? `<div class="submit-error-banner">${esc(e.submit)}</div>` : ''}
-    ${renderDeliveryAssessment(O.eventDate, O.country)}
+    ${renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, false, false, currentSavedDeadline())}
     <div class="review-ack-group">
     <div class="${ack1Cls}" id="f-ackDeadline" onclick="window.toggleAck('deadline')">
       <div class="${ack1CheckCls}"></div>
-      <div class="ack-text">${esc(deliveryAckText(O.eventDate, O.country))}</div>
+      <div class="ack-text">${esc(deliveryAckText(O.eventDate, O.country, new Date(), currentSavedDeadline()))}</div>
     </div>
     ${e.ackDeadline ? `<div class="form-error">${esc(e.ackDeadline)}</div>` : ''}
     ${renderRushAck(O, e)}
@@ -962,7 +999,7 @@ function renderStep5() {
       </div>
       <div class="rs-rows">
         <div class="rs-row"><span class="rs-label">Delivery Date</span><span class="rs-value">${formatDate(O.eventDate) || '<span style="color:var(--gray-400)">—</span>'}</span></div>
-        <div class="rs-row"><span class="rs-label">Artwork approval due</span><span class="rs-value">${esc(calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country))?.display || '')}</span></div>
+        <div class="rs-row"><span class="rs-label">Artwork approval due</span><span class="rs-value">${esc(calcEffectiveDeadline(O.eventDate, new Date(), leadExtraFor(O.country), currentSavedDeadline())?.display || '')}</span></div>
       </div>
     </div>
 
@@ -1304,7 +1341,7 @@ function attachListeners() {
       const typed = picked;
       e.target.value = O.eventDate;
       const box = document.getElementById('deliveryAssess');
-      if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), typed, true);
+      if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), typed, true, false, currentSavedDeadline());
       return;
     }
     O.eventDate = picked;
@@ -1313,7 +1350,7 @@ function attachListeners() {
     resetAcks();
     delete O.errors.eventDate;
     const box = document.getElementById('deliveryAssess');
-    if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true);
+    if (box) box.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, false, currentSavedDeadline());
   });
 
   // "Fastest delivery" / "Avoid rush fees" buttons (the tile is re-rendered, so listen on its container).
@@ -1326,7 +1363,7 @@ function attachListeners() {
     delete O.errors.eventDate;
     const input = document.getElementById('f-deliveryDate');
     if (input) input.value = O.eventDate;
-    assessBox.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true);
+    assessBox.innerHTML = renderDeliveryAssessment(O.eventDate, O.country, new Date(), null, true, false, currentSavedDeadline());
   });
 
   // Step 2 inputs
@@ -1489,9 +1526,16 @@ async function persistIntake({ finalize = false } = {}) {
     if (!O.projectId) {
       O.projectId = await createProject(O.eventName);
       O.startedNotified = false;
+      if (O.logoFiles.length) saveLogoFilesToDb(); // re-tag with the new project
     }
     try {
-      await saveOrderIntake(O.projectId, buildIntakePayload(), finalize);
+      const payload = buildIntakePayload();
+      await saveOrderIntake(O.projectId, payload, finalize);
+      // The server recalculates its deadline when either of these changes, so ours no longer applies.
+      if (O.savedDeadline && !savedDeadlineFor(O.savedDeadline, payload.event_date, payload.country)) {
+        O.savedDeadline = null;
+        saveDraft();
+      }
       return O.projectId;
     } catch (err) {
       if (err?.code === 'P0002' && attempt === 0) { O.projectId = null; continue; }
@@ -1507,7 +1551,9 @@ async function persistIntake({ finalize = false } = {}) {
 let serverSaveTimer = null, serverSaving = false, serverSavePending = false;
 // delay: discrete picks (clicks) save almost at once; typing waits briefly for a pause between keystrokes.
 function scheduleServerSave(delay = 500) {
-  if (!O.projectId || O.submitted || O.submitting || O.betaStep || O.syncStep) return;
+  if (discardingDraft || !O.projectId || O.submitted || O.submitting || O.betaStep || O.syncStep) return;
+  O.unsavedEdits = true;
+  saveDraft();
   clearTimeout(serverSaveTimer);
   serverSaveTimer = setTimeout(runServerSave, delay);
 }
@@ -1518,7 +1564,10 @@ async function runServerSave() {
   // The row needs valid contact/shipping/date fields (an empty date is rejected), so skip a partial edit of those.
   if (Object.keys(validate(1)).length || Object.keys(validate(2)).length) return;
   serverSaving = true;
-  try { await persistIntake(); }
+  try {
+    await persistIntake();
+    if (!serverSaveTimer && !serverSavePending) { O.unsavedEdits = false; saveDraft(); }
+  }
   catch (err) { console.warn('Autosave to server failed', err); }
   finally {
     serverSaving = false;
@@ -1544,7 +1593,7 @@ async function saveStartedOrder() {
         shipping: buildShipping(),
         projectId,
         projectUrl: `${window.location.origin}/project?project=${projectId}`,
-      approvalDeadline: calcApprovalDeadline(O.eventDate, leadExtraFor(O.country))?.iso || '',
+      approvalDeadline: currentSavedDeadline() || calcApprovalDeadline(O.eventDate, leadExtraFor(O.country))?.iso || '',
       }).catch(err => console.warn('Order started notification failed', err));
       // Customer-facing copy with the "continue your order" link.
       sendOrderStarted(projectId).catch(err => console.warn('Order started email failed', err));
@@ -1553,6 +1602,49 @@ async function saveStartedOrder() {
     console.warn('Could not save started order', err);
   }
 }
+
+// "Start New Order" in the header. Forgets this browser's saved order and opens a blank form. The order already on
+// the server is left as it is; the new one gets its own project after Step 2.
+window.startNewOrder = async function () {
+  if (discardingDraft || O.submitting) return;
+  // A blank or already submitted form has nothing to lose, so don't ask.
+  const inProgress = !O.submitted && !!(O.projectId || O.eventName.trim() || O.logoFiles.length);
+  const lines = ['Start a new order?', ''];
+  lines.push(O.projectId && O.startedNotified
+    ? 'Your current order stays saved. You can return to it with the link in your order email.'
+    : 'Your current order has not been saved yet and will be discarded.');
+  const canSave = !Object.keys(validate(1)).length && !Object.keys(validate(2)).length;
+  if (O.projectId && O.unsavedEdits && !canSave) lines.push('', 'Your latest changes can’t be saved because some required details are missing or invalid. They will be lost.');
+  if (O.logoFiles.length) lines.push('', 'Logos you added here are not uploaded yet and will need to be added again.');
+  if (inProgress && !window.confirm(lines.join('\n'))) return;
+
+  discardingDraft = true;
+  clearTimeout(serverSaveTimer);
+  serverSaveTimer = null;
+  serverSavePending = false;
+  // Push unsaved edits first. Only when there are some: re-sending an untouched
+  // draft could overwrite newer details saved from another device.
+  if (O.projectId && O.unsavedEdits && canSave) {
+    try {
+      // Not persistIntake: that would re-create a project staff had deleted.
+      await saveOrderIntake(O.projectId, buildIntakePayload(), false);
+    } catch (err) {
+      // P0002 = project deleted, 42501 = already submitted / locked: nothing left to save.
+      if (err?.code !== 'P0002' && err?.code !== '42501') {
+        console.warn('Could not save order before starting a new one', err);
+        discardingDraft = false;
+        O.restartError = 'We couldn’t save your latest changes, so your current order is still open. Check your connection and try again.';
+        render();
+        window.scrollTo(0, 0);
+        return;
+      }
+    }
+  }
+  clearDraft();
+  await clearLogoFilesDb();
+  // Drops any ?resume= so the old order isn't loaded straight back.
+  window.location.replace(window.location.pathname);
+};
 
 window.orderNext = async function () {
   const errors = validate(O.step);
@@ -1659,6 +1751,7 @@ window.orderSubmit = async function () {
     await persistIntake({ finalize: true });
 
     sendOrderConfirmation({
+      approvalDeadline: currentSavedDeadline() || '',
       contactName: O.contactName,
       contactEmail: O.contactEmail,
       courseName: O.courseName || '',
@@ -1939,6 +2032,16 @@ function fillBlanksFromRow(row) {
   }
 }
 
+const savedDeadlineFromRow = row => ({ event_date: row.event_date, country: row.country, approval_deadline: row.approval_deadline });
+
+// A draft reopened without its resume link may predate O.savedDeadline, so read it from the server.
+async function loadSavedDeadline(projectId) {
+  try {
+    const row = await loadOrderIntakeForResume(projectId);
+    if (row) O.savedDeadline = savedDeadlineFromRow(row);
+  } catch (err) { console.warn('Could not load the saved approval deadline', err); }
+}
+
 async function resumeOrder(projectId) {
   const sameDraft = O.projectId === projectId;
   let row = null;
@@ -1946,13 +2049,19 @@ async function resumeOrder(projectId) {
   catch (err) { console.warn('Could not load order to resume', err); }
   if (sameDraft) {
     // This browser already has a draft for the project: keep it, but backfill blanks from the server.
-    if (row) fillBlanksFromRow(row);
+    if (row) {
+      O.savedDeadline = savedDeadlineFromRow(row);
+      fillBlanksFromRow(row);
+    }
     return;
   }
   if (!row) {
     O.resumeNotice = 'We couldn’t find an order in progress for that link. It may have already been submitted. Start a new order below, or email design@gsds.space and we’ll help.';
     return;
   }
+  // Start from a blank form so nothing from another order's draft carries over.
+  Object.assign(O, JSON.parse(BLANK_DRAFT));
+  O.savedDeadline = savedDeadlineFromRow(row);
   O.projectId = projectId;
   O.startedNotified = true;   // already got both "started" emails
   O.eventName = row.event_name || '';
@@ -2021,9 +2130,12 @@ async function init() {
   });
   // The reset button wipes the whole draft — only for developers (?dev=1), never customers.
   if (new URLSearchParams(window.location.search).has('dev')) document.getElementById('devResetBtn')?.removeAttribute('hidden');
-  await loadLogoFilesFromDb();
+  const draftProjectId = O.projectId;
   const resumeId = new URLSearchParams(window.location.search).get('resume');
   if (resumeId && /^[0-9a-f-]{36}$/i.test(resumeId)) await resumeOrder(resumeId);
+  else if (O.projectId) await loadSavedDeadline(O.projectId);
+  await loadLogoFilesFromDb(O.projectId !== draftProjectId);
+  O.restored = !!(O.projectId || O.eventName.trim());
   render();
   prefillContactFromSession();
 
@@ -2037,6 +2149,7 @@ window.addEventListener('DOMContentLoaded', init);
 
 // TEMP: dev-only reset button in order.html; remove both together before shipping.
 window.debugResetOrderForm = async function () {
+  discardingDraft = true;
   clearDraft();
   await clearLogoFilesDb();
   window.location.reload();

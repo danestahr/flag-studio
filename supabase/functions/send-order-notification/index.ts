@@ -1,3 +1,4 @@
+import { atApprovalTime } from '../_shared/approval-time.ts';
 import { logEmail } from '../_shared/email-log.ts';
 import { testRedirect } from '../_shared/test-to.ts';
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
@@ -140,7 +141,7 @@ function buildHtml(p: OrderPayload & { safeProjectUrl: string }): string {
       ${row('Event Name', esc(p.eventName))}
       ${p.courseName ? row('Course Name', esc(p.courseName)) : ''}
       ${row('Delivery Date', esc(formatDate(p.eventDate)))}
-      ${p.approvalDeadline ? row('Artwork Approval Date', esc(formatDate(p.approvalDeadline))) : ''}
+      ${p.approvalDeadline ? row('Artwork Approval Date', `${esc(formatDate(p.approvalDeadline))}${atApprovalTime(p.approvalDeadline)}`) : ''}
       ${(() => {
         const url = safeUrl(p.eventUrl);
         return url ? row('Event URL', `<a href="${esc(url)}" style="color:#1a1a2e;">${esc(url)}</a>`) : '';
@@ -195,7 +196,7 @@ function buildText(p: OrderPayload & { safeProjectUrl: string }): string {
   lines.push(`Event Name: ${p.eventName}`);
   if (p.courseName) lines.push(`Course Name: ${p.courseName}`);
   lines.push(`Delivery Date: ${formatDate(p.eventDate)}`);
-  if (p.approvalDeadline) lines.push(`Artwork Approval Date: ${formatDate(p.approvalDeadline)}`);
+  if (p.approvalDeadline) lines.push(`Artwork Approval Date: ${formatDate(p.approvalDeadline)}${atApprovalTime(p.approvalDeadline)}`);
   if (safeUrl(p.eventUrl)) lines.push(`Event URL: ${p.eventUrl!.trim()}`);
   lines.push('');
 

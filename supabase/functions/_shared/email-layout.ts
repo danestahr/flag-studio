@@ -12,6 +12,14 @@ export function esc(s: unknown): string {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+// Free-text note typed by staff, shown as a quoted block.
+export function noteBlock(heading: string, note: string): string {
+  return `<div style="margin:0 0 24px;padding:14px 16px;background:#f8f8f8;border-left:3px solid #06b6d4;border-radius:6px;">
+        <p style="margin:0 0 6px;color:#888;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;">${esc(heading)}</p>
+        <p style="margin:0;color:#333;font-size:14px;line-height:1.6;">${esc(note).replace(/\r?\n/g, '<br>')}</p>
+      </div>`;
+}
+
 export function wrapEmailHtml(opts: { title: string; bodyHtml: string }): string {
   return `<!DOCTYPE html>
 <html>

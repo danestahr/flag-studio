@@ -235,7 +235,8 @@ window.updatePrestigeLink = async function () {
 window.sendToPrestige = async function () {
   if (!S.variations.length) { alert('No variations to export.'); return; }
   if (!S.projectId) { alert('Save your project first.'); return; }
-  if (!(await confirmPrestigeSend())) return;
+  const confirmed = await confirmPrestigeSend();
+  if (!confirmed) return;
   const btn = document.getElementById('prestigeSendBtn');
   const origLabel = btn?.innerHTML;
   if (btn) { btn.disabled = true; btn.textContent = 'Preparing…'; }
@@ -244,7 +245,7 @@ window.sendToPrestige = async function () {
     const designHash = await currentFlagDesignHash(S.projectId);
     const { zipBlob, summaryPdf } = await buildFlagsPrintZip(setStatus);
     setStatus('Sending to Prestige…');
-    await sendPrestigeOrder(S.projectId, S.projectName || 'Flag Order', zipBlob, { designHash, summaryPdf });
+    await sendPrestigeOrder(S.projectId, S.projectName || 'Flag Order', zipBlob, { designHash, summaryPdf, note: confirmed.note });
     // Keep the design status in step with the project overview's send button:
     // an approved (or already-sent) design becomes/stays sent_to_print.
     if (['approved', 'sent_to_print', 'shipped'].includes(S.projectStatus)) {
@@ -337,6 +338,8 @@ window.openShareModal = async function () {
     emailInput.value = '';
     loadOrderIntake(S.projectId).then(intake => { if (intake?.contact_email) emailInput.value = intake.contact_email; }).catch(() => {});
     document.getElementById('shareNotifyStatus').textContent = '';
+    document.getElementById('shareNoteWrap').hidden = !isAdmin;
+    document.getElementById('shareNoteInput').value = '';
     document.getElementById('shareModalOverlay').style.display = 'flex';
   } catch (err) {
     console.error(err);
@@ -406,7 +409,7 @@ window.notifyCustomer = async function () {
     // submit_design_for_review first.
     if (isAdmin) {
       if (S.projectStatus === 'draft') await submitDesignForReview(S.projectId, 'flags');
-      await adminSendDesignProof(S.projectId, 'flags');
+      await adminSendDesignProof(S.projectId, 'flags', document.getElementById('shareNoteInput').value.trim());
     }
     const intake = await loadOrderIntake(S.projectId).catch(() => null);
     await sendProofReady({

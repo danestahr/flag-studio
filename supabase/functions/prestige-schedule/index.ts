@@ -78,13 +78,14 @@ serve(async (req) => {
         .filter((o: any) => o.sent_at)
         .sort((a: any, b: any) => String(b.sent_at).localeCompare(String(a.sent_at)))[0];
       const refIso = AFTER_APPROVAL.includes(status) && cfg?.approved_at ? String(cfg.approved_at).slice(0, 10) : undefined;
+      const savedDeadline = intake?.event_date === eventIso && (intake?.country || 'US') === country ? intake?.approval_deadline : null;
       return {
         projectId: p.id,
         name: p.name,
         eventName: p.customer_info?.event_name || intake?.event_name || null,
         approvalDate: intake?.approval_deadline ?? null,
         inHandDate: sent?.in_hand_date || inHandDateIso(eventIso) || null,
-        rush: !!eventIso && isRush(eventIso, country, refIso),
+        rush: !!eventIso && isRush(eventIso, country, refIso, savedDeadline),
         status,
         orderId: sent?.id ?? null,
         hasSummary: !!sent?.summary_path,

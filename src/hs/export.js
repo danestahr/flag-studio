@@ -941,6 +941,10 @@ function ensureHsShareModal() {
         </div>
         <p class="share-modal-label" style="margin-top:1.25rem">Notify customer by email</p>
         <input class="share-email-input" id="hsShareModalEmailInput" type="email" placeholder="customer@email.com">
+        <div id="hsShareModalNoteWrap" hidden>
+          <p class="share-modal-label" style="margin-top:1rem">Note to customer (optional)</p>
+          <textarea class="share-email-input" id="hsShareModalNoteInput" rows="4" maxlength="2000" placeholder="Shown in the email and on the review page" style="resize:vertical;font-family:inherit"></textarea>
+        </div>
         <div id="hsShareModalNotifyStatus" style="font-size:13px;color:var(--gray-400);min-height:16px;margin-top:6px"></div>
         <button class="btn sm primary" style="width:100%;justify-content:center;margin-top:8px" onclick="notifyHsCustomer()">Send notification</button>
       </div>
@@ -984,6 +988,8 @@ window.openHsShareModal = async function () {
     emailInput.value = '';
     loadOrderIntake(HS.projectId).then(intake => { if (intake?.contact_email) emailInput.value = intake.contact_email; }).catch(() => {});
     document.getElementById('hsShareModalLinkInput').value = url;
+    document.getElementById('hsShareModalNoteWrap').hidden = !UI.isStaffOrAdmin;
+    document.getElementById('hsShareModalNoteInput').value = '';
     document.getElementById('hsShareModalNotifyStatus').textContent = '';
     document.getElementById('hsShareModalOverlay').style.display = 'flex';
   } catch (err) {
@@ -1036,7 +1042,7 @@ window.notifyHsCustomer = async function () {
     // same modal, it just never flips their own design's status for them.
     if (UI.isStaffOrAdmin) {
       if (HS.projectStatus === 'draft') await submitDesignForReview(HS.projectId, 'hole-signs');
-      await adminSendDesignProof(HS.projectId, 'hole-signs');
+      await adminSendDesignProof(HS.projectId, 'hole-signs', document.getElementById('hsShareModalNoteInput').value.trim());
     }
     const intake = await loadOrderIntake(HS.projectId).catch(() => null);
     await sendProofReady({
@@ -1044,6 +1050,7 @@ window.notifyHsCustomer = async function () {
       contactEmail: email,
       eventName: intake?.event_name || 'your event',
       reviewUrl: url,
+      productType: 'hole-signs',
     });
     if (UI.isStaffOrAdmin) {
       HS.projectStatus = 'proof_sent';

@@ -133,6 +133,18 @@ header {
   margin-bottom: 2rem;
 }
 
+.rv-proof-note {
+  padding: 14px 16px;
+  border: 1px solid var(--gray-200);
+  border-left: 3px solid #06b6d4;
+  border-radius: 8px;
+}
+.rv-proof-note-text {
+  font-size: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .rv-instructions {
   font-size: 14px;
   color: var(--gray-600);
